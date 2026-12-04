@@ -681,6 +681,42 @@
 
     .status.res { background: #e0f2fe; color: #075985; }
 
+    .fold {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+    }
+
+    .fold > summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 14px;
+      cursor: pointer;
+      list-style: none;
+    }
+
+    .fold > summary::-webkit-details-marker { display: none; }
+
+    .fold > summary::after {
+      content: "▾";
+      flex: 0 0 auto;
+      color: var(--muted);
+      transition: transform 0.15s;
+    }
+
+    .fold[open] > summary { border-bottom: 1px solid var(--line); }
+    .fold[open] > summary::after { transform: rotate(180deg); }
+
+    .fold > summary > h2 { flex: 1; min-width: 0; }
+
+    .fold-body {
+      display: grid;
+      gap: 12px;
+      padding: 14px;
+    }
+
     .row-actions {
       display: flex;
       align-items: center;
@@ -750,6 +786,7 @@
           </div>
           <div id="accountsSummary" class="stack"></div>
           <p class="fine bad-text" id="accountsWarn" hidden></p>
+          <p class="fine">Les soldes se calculent à partir de ce que tu enregistres. Pour caler un compte sur son solde réel : Gérer → Rapprocher.</p>
           <button class="btn secondary" type="button" data-jump="accounts">Gérer les comptes et les virements</button>
         </section>
         <section class="panel" id="reservePanel">
@@ -800,21 +837,26 @@
             <div class="form-row"><label>Freelance / autres</label><input id="fundOther" inputmode="decimal" type="number" min="0" step="0.01"></div>
           </div>
           <div class="form-row"><label>Compte crédité</label><select id="fundAccount"></select></div>
+          <p class="fine" id="fundAccountNote"></p>
           <button class="btn" id="saveFund" type="button">Enregistrer</button>
         </section>
-        <section class="panel">
-          <div class="stack">
+        <details class="fold" id="recvDetails">
+          <summary>
             <h2 id="recvTitle">Revenu perçu ce mois</h2>
+            <span class="hint" id="recvSummary"></span>
+          </summary>
+          <div class="fold-body">
             <p class="fine" id="recvHint"></p>
+            <div class="form-grid">
+              <div class="form-row"><label>Salaire principal</label><input id="recvSalary" inputmode="decimal" type="number" min="0" step="0.01"></div>
+              <div class="form-row"><label>Primes</label><input id="recvBonus" inputmode="decimal" type="number" min="0" step="0.01"></div>
+              <div class="form-row"><label>Freelance / autres</label><input id="recvOther" inputmode="decimal" type="number" min="0" step="0.01"></div>
+            </div>
+            <div class="form-row"><label>Compte crédité</label><select id="recvAccount"></select></div>
+            <p class="fine" id="recvAccountNote"></p>
+            <button class="btn" id="saveRecv" type="button">Enregistrer</button>
           </div>
-          <div class="form-grid">
-            <div class="form-row"><label>Salaire principal</label><input id="recvSalary" inputmode="decimal" type="number" min="0" step="0.01"></div>
-            <div class="form-row"><label>Primes</label><input id="recvBonus" inputmode="decimal" type="number" min="0" step="0.01"></div>
-            <div class="form-row"><label>Freelance / autres</label><input id="recvOther" inputmode="decimal" type="number" min="0" step="0.01"></div>
-          </div>
-          <div class="form-row"><label>Compte crédité</label><select id="recvAccount"></select></div>
-          <button class="btn" id="saveRecv" type="button">Enregistrer</button>
-        </section>
+        </details>
         <section class="panel">
           <div class="panel-title">
             <h2>Revenu exceptionnel</h2>
@@ -894,7 +936,8 @@
             <button class="icon-btn" id="addAccount" type="button" title="Ajouter un compte">+</button>
           </div>
           <p class="fine" id="accountsAsOf"></p>
-          <p class="fine">Solde = départ + revenus + réserve reçue + virements reçus − dépenses − virements envoyés. Seules comptent les opérations datées entre la date de départ et aujourd'hui.</p>
+          <p class="fine">Solde = départ + revenus + réserve reçue + virements reçus − dépenses − virements envoyés, pour les opérations datées jusqu'à aujourd'hui.</p>
+          <p class="fine">Si tu ne saisis pas de solde de départ, tout ce que tu enregistres compte. Si tu en saisis un (ton solde réel à une date), seules comptent les opérations à partir de cette date : les précédentes sont déjà dedans.</p>
           <p class="fine bad-text" id="accountsMsg" hidden></p>
           <div id="accountEditList" class="stack"></div>
           <button class="btn" id="saveAccounts" type="button">Enregistrer</button>
@@ -1392,8 +1435,18 @@
     // Solde = départ + revenus + réserve reçue + virements reçus − dépenses − virements envoyés
     // (+/− ajustements), pour les opérations datées de « depuis » jusqu'à aujourd'hui.
     // Un revenu mensuel compte à partir du 1er du mois concerné.
+    // La date de départ n'a de sens que s'il y a un solde de départ (il contient déjà les opérations antérieures).
+    // Sans solde de départ, tout ce qui est saisi compte.
+    function accountSince(acc) {
+      return numberValue(acc.opening) !== 0 && acc.since ? acc.since : "0000-01-01";
+    }
+
+    function frDate(iso) {
+      return String(iso || "").split("-").reverse().join("/");
+    }
+
     function accountBalance(acc, asOf = todayISO()) {
-      const since = acc.since || "0000-01-01";
+      const since = accountSince(acc);
       const inside = date => typeof date === "string" && date >= since && date <= asOf;
       let inn = 0;
       let out = 0;
@@ -1416,6 +1469,22 @@
       });
       const opening = numberValue(acc.opening);
       return { opening, inn, out, balance: opening + inn - out };
+    }
+
+    // Dit clairement ce que le revenu enregistré a fait (ou pas) au solde du compte.
+    function incomeCreditNote(year, index) {
+      const row = incomeRow(year, index);
+      const total = numberValue(row.salary) + numberValue(row.bonus) + numberValue(row.other);
+      if (!total) return "";
+      if (!row.accountId) return "Aucun compte choisi : ce revenu ne compte dans aucun solde.";
+      const acc = accountById(row.accountId);
+      if (!acc) return "Le compte choisi n'existe plus : ce revenu ne compte dans aucun solde.";
+      const date = `${year}-${pad2(index + 1)}-01`;
+      if (date < accountSince(acc)) {
+        return `Non compté dans le solde de « ${acc.name} » : ce revenu date d'avant le départ du compte (${frDate(acc.since)}) et est déjà compris dans son solde de départ.`;
+      }
+      if (date > todayISO()) return `Sera compté dans le solde de « ${acc.name} » à partir du ${frDate(date)}.`;
+      return `Compté dans le solde de « ${acc.name} » : +${money.format(total)}.`;
     }
 
     function unassignedCount() {
@@ -1746,8 +1815,8 @@
                   <button class="icon-btn" data-delete-account="${escapeAttr(acc.id)}" title="Supprimer" type="button">×</button>
                 </div>
                 <div class="grid-2">
-                  <div class="form-row"><label>Solde de départ</label><input data-account-opening="${escapeAttr(acc.id)}" type="number" step="0.01" inputmode="decimal" value="${numberValue(acc.opening) || ""}"></div>
-                  <div class="form-row"><label>Au (date)</label><input data-account-since="${escapeAttr(acc.id)}" type="date" value="${escapeAttr(acc.since || "")}"></div>
+                  <div class="form-row"><label>Solde de départ (facultatif)</label><input data-account-opening="${escapeAttr(acc.id)}" type="number" step="0.01" inputmode="decimal" value="${numberValue(acc.opening) || ""}"></div>
+                  <div class="form-row"><label>À partir du</label><input data-account-since="${escapeAttr(acc.id)}" type="date" value="${escapeAttr(acc.since || "")}"></div>
                 </div>
                 <p class="fine">Solde actuel : <b class="${b.balance < 0 ? "bad-text" : ""}">${money.format(b.balance)}</b> · entrées ${money.format(b.inn)} · sorties ${money.format(b.out)}</p>
               </article>`;
@@ -1783,10 +1852,14 @@
       document.getElementById("fundTitle").textContent = `Budget de ${monthName(m).toLowerCase()} ${y}`;
       document.getElementById("fundHint").textContent = `Financé par le revenu perçu en ${monthName(prev.index).toLowerCase()} ${prev.year}.`;
       fillIncomeForm("fund", prev.year, prev.index);
+      document.getElementById("fundAccountNote").textContent = incomeCreditNote(prev.year, prev.index);
 
       document.getElementById("recvTitle").textContent = `Revenu perçu en ${monthName(m).toLowerCase()} ${y}`;
-      document.getElementById("recvHint").textContent = `Il financera les dépenses de ${monthName(next.index).toLowerCase()} ${next.year}.`;
+      document.getElementById("recvHint").textContent = `Pas encore reçu ? Laisse vide. Saisis-le quand tu le reçois : il financera les dépenses de ${monthName(next.index).toLowerCase()} ${next.year}.`;
       fillIncomeForm("recv", y, m);
+      document.getElementById("recvAccountNote").textContent = incomeCreditNote(y, m);
+      const recvTotal = incomeTotal(y, m);
+      document.getElementById("recvSummary").textContent = recvTotal > 0 ? `Reçu : ${money.format(recvTotal)}` : "À saisir à la réception";
 
       const reserveDate = document.getElementById("reserveDate");
       reserveDate.value = reserveDate.value || `${monthDatePrefix(y, m)}-01`;
@@ -2134,7 +2207,7 @@
       document.querySelectorAll("[data-account-since]").forEach(input => {
         const item = state.accounts.find(a => a.id === input.dataset.accountSince);
         if (!item) return;
-        const value = input.value || item.since || "";
+        const value = input.value || "";
         if (value !== (item.since || "")) { item.since = value; item.u = stamp(); }
       });
     }
