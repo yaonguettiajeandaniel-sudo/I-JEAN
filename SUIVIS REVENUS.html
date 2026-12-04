@@ -207,6 +207,13 @@
       display: grid;
     }
 
+    .col {
+      display: grid;
+      gap: 14px;
+      align-content: start;
+      min-width: 0;
+    }
+
     .panel {
       padding: 14px;
       display: grid;
@@ -548,15 +555,29 @@
         align-items: start;
       }
 
+      /* Deux colonnes qui se remplissent de haut en bas, sans trous entre les blocs. */
       .view.active {
         grid-column: 1 / -1;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
+        display: block;
+        column-count: 2;
+        column-gap: 14px;
+      }
+
+      .view.active > * {
+        break-inside: avoid;
+        margin-bottom: 14px;
+      }
+
+      /* Accueil : deux colonnes fixes (situation à gauche, détail du mois à droite). */
+      #dashboard.active {
+        display: grid;
+        column-count: auto;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 14px;
         align-items: start;
       }
 
-      #dashboard.active {
-        grid-template-columns: minmax(320px, 0.8fr) minmax(360px, 1.2fr);
-      }
+      #dashboard.active > * { margin-bottom: 0; }
     }
 
     [hidden] { display: none !important; }
@@ -767,6 +788,7 @@
 
     <main>
       <section id="dashboard" class="view active" aria-label="Tableau de bord">
+        <div class="col">
         <div class="nudge" id="fundingNudge" hidden>
           <span id="fundingNudgeText"></span>
           <button class="btn" id="fundingNudgeBtn" type="button" data-jump="income">Saisir le revenu</button>
@@ -827,6 +849,8 @@
             </div>
           </details>
         </section>
+        </div>
+        <div class="col">
         <section class="panel">
           <div class="panel-title">
             <h2>Répartition du mois</h2>
@@ -852,6 +876,7 @@
           </div>
           <div id="savingsCompact" class="stack"></div>
         </section>
+        </div>
       </section>
 
       <section id="income" class="view" aria-label="Revenus">
