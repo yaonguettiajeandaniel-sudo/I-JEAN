@@ -680,6 +680,7 @@
     }
 
     .status.res { background: #e0f2fe; color: #075985; }
+    .res-note { color: #075985; }
 
     .fold {
       border: 1px solid var(--line);
@@ -778,6 +779,7 @@
             <div class="metric"><span>Dépassements</span><strong id="metricBad">0</strong></div>
           </div>
           <p class="fine" id="receivedHint"></p>
+          <p class="fine res-note" id="reserveSpentNote" hidden></p>
         </div>
         <section class="panel" id="accountsPanel">
           <div class="panel-title">
@@ -796,7 +798,24 @@
           </div>
           <div class="reserve-balance" id="reserveBalance">0</div>
           <p class="fine" id="reserveMonth"></p>
-          <p class="fine">Revenus exceptionnels reçus, moins les dépenses payées par la réserve. Elle n'entre pas dans le budget.</p>
+          <p class="fine">Revenus exceptionnels, restes des mois terminés et sommes mises de côté, moins les dépenses payées par la réserve et les transferts vers le budget.</p>
+          <details class="fold" id="moveDetails">
+            <summary><h2 id="moveFormTitle">Transférer réserve ↔ budget</h2></summary>
+            <div class="fold-body">
+              <p class="fine" id="moveHint"></p>
+              <p class="fine">De la réserve vers le budget : tu renforces le budget de ce mois. Du budget vers la réserve : tu mets de côté une partie de ce qui reste. Les comptes (banque, mobile money) ne bougent pas : c'est seulement un changement de poche.</p>
+              <div class="form-grid">
+                <div class="form-row"><label>Sens</label><select id="moveDir"><option value="toBudget">De la réserve vers le budget</option><option value="toReserve">Du budget vers la réserve</option></select></div>
+                <div class="form-row"><label>Catégorie</label><select id="moveCategory"></select></div>
+                <div class="form-row"><label>Montant</label><input id="moveAmount" inputmode="decimal" type="number" min="0" step="0.01"></div>
+                <div class="form-row"><label>Note (optionnel)</label><input id="moveNote" placeholder="Ex. imprévu santé"></div>
+              </div>
+              <p class="fine bad-text" id="moveMsg" hidden></p>
+              <button class="btn" id="addMove" type="button">Enregistrer le transfert</button>
+              <button class="btn secondary" id="cancelMoveEdit" type="button" hidden>Annuler la modification</button>
+              <div id="moveList" class="stack"></div>
+            </div>
+          </details>
         </section>
         <section class="panel">
           <div class="panel-title">
@@ -1176,7 +1195,8 @@
     ];
 
     // Listes d'éléments synchronisées (chacune : id, créé c, modifié u ; suppressions par pierres tombales).
-    const LIST_KEYS = ["budgets", "expenses", "reserve", "savings", "accounts", "transfers", "adjustments"];
+    // moves = transferts entre la réserve et le budget d'un mois (sens "toBudget" ou "toReserve").
+    const LIST_KEYS = ["budgets", "expenses", "reserve", "savings", "accounts", "transfers", "adjustments", "moves"];
 
     function pad2(n) { return String(n).padStart(2, "0"); }
 
@@ -1221,6 +1241,7 @@
         accounts: defaultAccounts(),
         transfers: [],
         adjustments: [],
+        moves: [],
         deleted: {},
         settings: { currency: "EUR", u: 0 },
         lastAccount: "",
@@ -1312,6 +1333,10 @@
         const y = parseInt(String(r.date || "").slice(0, 4), 10);
         if (Number.isInteger(y)) years.add(y);
       });
+      (s.moves || []).forEach(mv => {
+        const y = Number(mv.year);
+        if (Number.isInteger(y)) years.add(y);
+      });
       [...(s.transfers || []), ...(s.adjustments || [])].forEach(item => {
         const y = parseInt(String(item.date || "").slice(0, 4), 10);
         if (Number.isInteger(y)) years.add(y);
@@ -1399,22 +1424,61 @@
         .sort((a, b) => String(b.date).localeCompare(String(a.date)));
     }
 
-    // Réserve = revenus exceptionnels reçus − dépenses payées par la réserve (cumul, tous mois confondus).
-    function reserveSummary(year, index) {
-      const totalIn = sumAmounts(state.reserve);
-      const totalOut = sumAmounts(state.expenses.filter(e => e.fromReserve));
+    // Transferts réserve <-> budget d'un mois : "toBudget" ajoute au budget, "toReserve" en retire.
+    function moveSigned(mv) {
+      const v = numberValue(mv.amount);
+      return mv.dir === "toBudget" ? v : mv.dir === "toReserve" ? -v : 0;
+    }
+
+    function monthMoves(year, index, skipId) {
+      return state.moves.filter(mv => mv.id !== skipId && Number(mv.year) === year && Number(mv.month) === index);
+    }
+
+    function sumMoves(list, dir) {
+      return sumAmounts(list.filter(mv => mv.dir === dir));
+    }
+
+    // Reste positif d'un mois TERMINÉ : il passe tout seul dans la réserve au 1er du mois suivant.
+    // Calculé (jamais enregistré) : si tu corriges une ancienne dépense, la réserve suit.
+    function reserveSweeps() {
+      const now = new Date();
+      const end = now.getFullYear() * 12 + now.getMonth();
+      const out = [];
+      for (let k = START.year * 12 + START.month; k < end; k++) {
+        const year = Math.floor(k / 12);
+        const index = k % 12;
+        const rest = Math.round(monthSummary(year, index).rest * 100) / 100;
+        if (rest > 0) {
+          const n = nextPeriod(year, index);
+          out.push({ year, index, amount: rest, date: `${n.year}-${pad2(n.index + 1)}-01` });
+        }
+      }
+      return out;
+    }
+
+    // Réserve = revenus exceptionnels + restes des mois terminés + sommes mises de côté
+    //           − dépenses payées par la réserve − transferts vers le budget (cumul, tous mois confondus).
+    function reserveSummary(year, index, skipMoveId) {
+      const sweeps = reserveSweeps();
+      const moves = state.moves.filter(mv => mv.id !== skipMoveId);
+      const monthMv = moves.filter(mv => Number(mv.year) === year && Number(mv.month) === index);
+      const prefix = monthDatePrefix(year, index);
+      const reserveOut = state.expenses.filter(e => e.fromReserve);
       return {
-        balance: totalIn - totalOut,
-        monthIn: sumAmounts(reserveEntries(year, index)),
-        monthOut: sumAmounts(monthExpenses(year, index).filter(e => e.fromReserve))
+        balance: sumAmounts(state.reserve) + sumAmounts(sweeps) + sumMoves(moves, "toReserve")
+          - sumAmounts(reserveOut) - sumMoves(moves, "toBudget"),
+        monthIn: sumAmounts(reserveEntries(year, index)) + sumAmounts(sweeps.filter(w => w.date.startsWith(prefix))) + sumMoves(monthMv, "toReserve"),
+        monthOut: sumAmounts(monthExpenses(year, index).filter(e => e.fromReserve)) + sumMoves(monthMv, "toBudget")
       };
     }
 
     function reserveYear(year) {
       const prefix = `${year}-`;
+      const moves = state.moves.filter(mv => Number(mv.year) === year);
       return {
-        inn: sumAmounts(state.reserve.filter(r => String(r.date || "").startsWith(prefix))),
-        out: sumAmounts(state.expenses.filter(e => e.fromReserve && String(e.date || "").startsWith(prefix)))
+        inn: sumAmounts(state.reserve.filter(r => String(r.date || "").startsWith(prefix)))
+          + sumAmounts(reserveSweeps().filter(w => w.date.startsWith(prefix))) + sumMoves(moves, "toReserve"),
+        out: sumAmounts(state.expenses.filter(e => e.fromReserve && String(e.date || "").startsWith(prefix))) + sumMoves(moves, "toBudget")
       };
     }
 
@@ -1513,22 +1577,36 @@
       return index < 0 ? "#9aa39f" : CATEGORY_PALETTE[index % CATEGORY_PALETTE.length];
     }
 
-    function monthSummary(year, index) {
-      const budget = fundingIncome(year, index);
+    // opts.skipMoveId : calcule le mois sans un transfert (pour contrôler un transfert qu'on modifie).
+    function monthSummary(year, index, opts = {}) {
+      const base = fundingIncome(year, index);
+      const moves = monthMoves(year, index, opts.skipMoveId);
+      const known = new Set(state.budgets.map(b => b.id));
+      // Transfert sans catégorie (ou vers une catégorie supprimée) : réparti selon les pourcentages.
+      const spread = moves.filter(mv => !known.has(mv.categoryId)).reduce((sum, mv) => sum + moveSigned(mv), 0);
+      const moved = moves.reduce((sum, mv) => sum + moveSigned(mv), 0);
+      const budget = base + moved;
       const expenses = budgetExpenses(year, index);
+      const viaReserveList = monthExpenses(year, index).filter(e => e.fromReserve);
       const rows = state.budgets.map(cat => {
-        const limit = budget * numberValue(cat.percent);
+        const direct = moves.filter(mv => mv.categoryId === cat.id).reduce((sum, mv) => sum + moveSigned(mv), 0);
+        const shift = spread * numberValue(cat.percent) + direct;
+        const limit = base * numberValue(cat.percent) + shift;
         const spent = expenses.filter(e => categoryMatches(e, cat)).reduce((sum, e) => sum + numberValue(e.amount), 0);
+        const viaReserve = viaReserveList.filter(e => categoryMatches(e, cat)).reduce((sum, e) => sum + numberValue(e.amount), 0);
         const ratio = limit > 0 ? spent / limit : (spent > 0 ? 2 : 0);
         const status = ratio > 1 ? "bad" : ratio >= 0.8 ? "warn" : "ok";
-        return { ...cat, limit, spent, rest: limit - spent, ratio, status };
+        return { ...cat, limit, spent, rest: limit - spent, ratio, status, shift, viaReserve };
       });
       const totalSpent = expenses.reduce((sum, e) => sum + numberValue(e.amount), 0);
       return {
+        base,
+        moved,
         revenue: budget,
         received: incomeTotal(year, index),
         rows,
         totalSpent,
+        viaReserve: sumAmounts(viaReserveList),
         rest: budget - totalSpent,
         warnings: rows.filter(row => row.status === "warn").length,
         over: rows.filter(row => row.status === "bad").length
@@ -1565,6 +1643,7 @@
       renderAccountSelects();
       renderHeader();
       renderDashboard();
+      renderMoves();
       renderAccountsSummary();
       renderExpenses();
       if (!skipForms) {
@@ -1606,6 +1685,14 @@
       document.getElementById("metricSpent").textContent = money.format(summary.totalSpent);
       document.getElementById("metricWarn").textContent = summary.warnings;
       document.getElementById("metricBad").textContent = summary.over;
+      const notes = [];
+      if (summary.viaReserve > 0) notes.push(`Payé par la réserve : ${money.format(summary.viaReserve)} (hors budget)`);
+      if (Math.abs(summary.moved) > 0.005) {
+        notes.push(`Transferts : ${summary.moved > 0 ? `+${money.format(summary.moved)} venus de la réserve` : `−${money.format(-summary.moved)} mis de côté`}`);
+      }
+      const noteEl = document.getElementById("reserveSpentNote");
+      noteEl.hidden = !notes.length;
+      noteEl.textContent = notes.join(" · ");
     }
 
     function renderDashboard() {
@@ -1616,7 +1703,7 @@
       const next = nextPeriod(y, m);
 
       const nudge = document.getElementById("fundingNudge");
-      nudge.hidden = summary.revenue > 0;
+      nudge.hidden = summary.base > 0;
       document.getElementById("fundingNudgeText").textContent =
         `Le budget de ${monthName(m).toLowerCase()} vient du revenu perçu en ${periodLabel(prev, y)}, qui n'est pas encore saisi.`;
       document.getElementById("fundingNudgeBtn").textContent = `Saisir le revenu de ${periodLabel(prev, y)}`;
@@ -1630,7 +1717,7 @@
       document.getElementById("budgetList").innerHTML = summary.rows.length
         ? summary.rows.map(budgetRow).join("")
         : `<div class="empty">Aucune catégorie de budget.</div>`;
-      renderCategoryChart(summary.rows);
+      renderCategoryChart(summary.rows, summary.viaReserve);
 
       const recent = monthExpenses(y, m).slice(0, 4);
       document.getElementById("recentExpenses").innerHTML = recent.length
@@ -1655,16 +1742,20 @@
       document.getElementById("reserveHint").textContent = r.balance < 0 ? "Dépassée" : "";
       document.getElementById("reserveHint").className = "hint" + (r.balance < 0 ? " bad-text" : "");
       document.getElementById("reserveMonth").textContent =
-        `En ${monthName(m).toLowerCase()} : +${money.format(r.monthIn)} reçus · −${money.format(r.monthOut)} dépensés.`;
+        `En ${monthName(m).toLowerCase()} : +${money.format(r.monthIn)} entrés · −${money.format(r.monthOut)} sortis.`;
     }
 
-    function renderCategoryChart(rows) {
+    function renderCategoryChart(rows, viaReserve = 0) {
       const el = document.getElementById("categoryChart");
       const legend = document.getElementById("categoryLegend");
       const total = rows.reduce((sum, row) => sum + row.spent, 0);
+      const reserveLine = viaReserve > 0
+        ? `<div class="fine res-note">+ ${money.format(viaReserve)} payés par la réserve (hors graphique)</div>` : "";
       if (!total) {
         el.style.background = "#e7edea";
-        legend.innerHTML = `<div class="empty">Pas encore de dépenses ce mois-ci.</div>`;
+        legend.innerHTML = viaReserve > 0
+          ? `<div class="empty">Aucune dépense sur le budget ce mois-ci.<br><span class="res-note">${money.format(viaReserve)} payés par la réserve.</span></div>`
+          : `<div class="empty">Pas encore de dépenses ce mois-ci.</div>`;
         return;
       }
       let acc = 0;
@@ -1684,12 +1775,15 @@
             <span>${escapeHtml(row.name)}</span>
             <b>${pct.format(row.spent / total)}</b>
           </div>`;
-      }).join("");
+      }).join("") + reserveLine;
     }
 
     function budgetRow(row) {
       const width = Math.min(100, Math.max(0, row.ratio * 100));
       const label = row.status === "bad" ? "Dépassé" : row.status === "warn" ? "Proche" : "OK";
+      const notes = [];
+      if (row.viaReserve > 0) notes.push(`+ ${money.format(row.viaReserve)} payés par la réserve (hors limite)`);
+      if (Math.abs(row.shift) > 0.005) notes.push(`Limite ${row.shift > 0 ? "augmentée" : "réduite"} de ${money.format(Math.abs(row.shift))} par transfert`);
       return `
         <article class="budget-row">
           <div class="row-head">
@@ -1701,7 +1795,8 @@
             <span>Limite<b>${money.format(row.limit)}</b></span>
             <span>Dépense<b>${money.format(row.spent)}</b></span>
             <span>Reste<b>${money.format(row.rest)}</b></span>
-          </div>
+          </div>${notes.length ? `
+          <p class="fine res-note">${notes.join("<br>")}</p>` : ""}
         </article>`;
     }
 
@@ -1867,9 +1962,13 @@
         .filter(r => String(r.date || "").startsWith(`${y}-`))
         .sort((a, b) => String(b.date).localeCompare(String(a.date)));
       document.getElementById("reserveSolde").textContent = `Solde : ${money.format(reserveSummary(y, m).balance)}`;
-      document.getElementById("reserveList").innerHTML = yearEntries.length
-        ? yearEntries.map(reserveRow).join("")
-        : `<div class="empty">Aucun revenu exceptionnel en ${y}.</div>`;
+      const reserveRows = [
+        ...yearEntries.map(entry => ({ date: String(entry.date || ""), html: reserveRow(entry) })),
+        ...reserveSweeps().filter(w => w.date.startsWith(`${y}-`)).map(w => ({ date: w.date, html: sweepRow(w) }))
+      ].sort((a, b) => b.date.localeCompare(a.date));
+      document.getElementById("reserveList").innerHTML = reserveRows.length
+        ? reserveRows.map(r => r.html).join("")
+        : `<div class="empty">Aucune entrée dans la réserve en ${y}.</div>`;
 
       document.getElementById("incomeYearLabel").textContent = y;
       document.getElementById("incomeHistory").innerHTML = MONTHS.map((month, index) => {
@@ -1899,7 +1998,7 @@
 
     // Boutons et titres selon qu'on ajoute ou qu'on modifie ; abandonne si la ligne a disparu (suppression, synchro).
     function renderEditModes() {
-      if (editing && !(editedExpense() || editedReserve() || editedTransfer())) editing = null;
+      if (editing && !(editedExpense() || editedReserve() || editedTransfer() || editedMove())) editing = null;
       const expenseOn = !!editedExpense();
       document.getElementById("expenseFormTitle").textContent = expenseOn ? "Modifier la dépense" : "Nouvelle dépense";
       document.getElementById("addExpense").textContent = expenseOn ? "Enregistrer les modifications" : "Ajouter";
@@ -1907,10 +2006,91 @@
       const reserveOn = !!editedReserve();
       document.getElementById("addReserve").textContent = reserveOn ? "Enregistrer les modifications" : "Ajouter à la réserve";
       document.getElementById("cancelReserveEdit").hidden = !reserveOn;
+      const moveOn = !!editedMove();
+      document.getElementById("moveFormTitle").textContent = moveOn ? "Modifier le transfert" : "Transférer réserve ↔ budget";
+      document.getElementById("addMove").textContent = moveOn ? "Enregistrer les modifications" : "Enregistrer le transfert";
+      document.getElementById("cancelMoveEdit").hidden = !moveOn;
       const transferOn = !!editedTransfer();
       document.getElementById("transferFormTitle").textContent = transferOn ? "Modifier le virement" : "Virement entre comptes";
       document.getElementById("addTransfer").textContent = transferOn ? "Enregistrer les modifications" : "Enregistrer le virement";
       document.getElementById("cancelTransferEdit").hidden = !transferOn;
+    }
+
+    function editedMove() {
+      return editing && editing.kind === "move" ? state.moves.find(x => x.id === editing.id) || null : null;
+    }
+
+    function setMoveMessage(text) {
+      const el = document.getElementById("moveMsg");
+      el.textContent = text || "";
+      el.hidden = !text;
+    }
+
+    function clearMoveForm() {
+      document.getElementById("moveAmount").value = "";
+      document.getElementById("moveNote").value = "";
+      setMoveMessage("");
+    }
+
+    function moveRow(mv) {
+      const isEditing = editing && editing.kind === "move" && editing.id === mv.id;
+      const cat = mv.categoryId ? state.budgets.find(b => b.id === mv.categoryId) : null;
+      const target = cat ? cat.name : "toutes les catégories";
+      return `
+        <article class="expense-row${isEditing ? " editing" : ""}">
+          <div class="row-head">
+            <strong>${mv.dir === "toBudget" ? "Réserve → Budget" : "Budget → Réserve"}</strong>
+            <span>${money.format(numberValue(mv.amount))}</span>
+          </div>
+          <small>${escapeHtml(monthName(Number(mv.month)))} ${escapeHtml(mv.year)} · ${escapeHtml(target)}${mv.note ? ` - ${escapeHtml(mv.note)}` : ""}</small>
+          <div class="row-actions">
+            <button class="mini-btn" data-edit-move="${escapeAttr(mv.id)}" type="button">Modifier</button>
+            <button class="icon-btn" data-delete-move="${escapeAttr(mv.id)}" title="Supprimer" type="button">×</button>
+          </div>
+        </article>`;
+    }
+
+    function renderMoves() {
+      const y = state.selectedYear;
+      const m = state.selectedMonth;
+      const select = document.getElementById("moveCategory");
+      const current = select.value;
+      select.innerHTML = `<option value="">Toutes (répartition habituelle)</option>`
+        + state.budgets.map(b => `<option value="${escapeAttr(b.id)}">${escapeHtml(b.name)}</option>`).join("");
+      if ([...select.options].some(o => o.value === current)) select.value = current;
+      const edited = editedMove();
+      const skip = edited ? edited.id : undefined;
+      const r = reserveSummary(y, m, skip);
+      const s = monthSummary(y, m, { skipMoveId: skip });
+      document.getElementById("moveHint").textContent =
+        `Pour ${monthName(m).toLowerCase()} ${y} · réserve : ${money.format(r.balance)} · reste du budget : ${money.format(s.rest)}.`;
+      const list = state.moves
+        .filter(mv => Number(mv.year) === y)
+        .sort((a, b) => (Number(b.month) - Number(a.month)) || (b.c - a.c));
+      document.getElementById("moveList").innerHTML = list.length
+        ? list.map(moveRow).join("")
+        : `<div class="empty">Aucun transfert en ${y}.</div>`;
+    }
+
+    function startEditMove(id) {
+      const mv = state.moves.find(x => x.id === id);
+      if (!mv) return;
+      if (editing && editing.kind === "expense") clearExpenseForm();
+      if (editing && editing.kind === "reserve") clearReserveForm();
+      if (editing && editing.kind === "transfer") clearTransferForm();
+      editing = { kind: "move", id };
+      if (Number.isInteger(Number(mv.year)) && Number.isInteger(Number(mv.month))) {
+        state.selectedYear = Number(mv.year);
+        state.selectedMonth = Number(mv.month);
+      }
+      setView("dashboard");
+      render();
+      document.getElementById("moveDetails").open = true;
+      document.getElementById("moveDir").value = mv.dir === "toReserve" ? "toReserve" : "toBudget";
+      document.getElementById("moveCategory").value = mv.categoryId && state.budgets.some(b => b.id === mv.categoryId) ? mv.categoryId : "";
+      document.getElementById("moveAmount").value = numberValue(mv.amount);
+      document.getElementById("moveNote").value = mv.note || "";
+      document.getElementById("moveAmount").focus();
     }
 
     function editedTransfer() {
@@ -1932,6 +2112,7 @@
     function startEditTransfer(id) {
       const t = state.transfers.find(x => x.id === id);
       if (!t) return;
+      if (editing && editing.kind === "move") clearMoveForm();
       editing = { kind: "transfer", id };
       setView("accounts");
       render();
@@ -1962,6 +2143,7 @@
       editing = null;
       if (kind === "expense") clearExpenseForm();
       else if (kind === "reserve") clearReserveForm();
+      else if (kind === "move") clearMoveForm();
       else clearTransferForm();
       render();
     }
@@ -1971,6 +2153,7 @@
       if (!e) return;
       if (editing && editing.kind === "reserve") clearReserveForm();
       if (editing && editing.kind === "transfer") clearTransferForm();
+      if (editing && editing.kind === "move") clearMoveForm();
       editing = { kind: "expense", id };
       setView("expenses");
       document.getElementById("expenseDate").value = e.date || "";
@@ -1989,6 +2172,7 @@
       if (!r) return;
       if (editing && editing.kind === "expense") clearExpenseForm();
       if (editing && editing.kind === "transfer") clearTransferForm();
+      if (editing && editing.kind === "move") clearMoveForm();
       editing = { kind: "reserve", id };
       setView("income");
       document.getElementById("reserveDate").value = r.date || "";
@@ -1997,6 +2181,17 @@
       render();
       document.getElementById("reserveAccount").value = r.accountId && accountById(r.accountId) ? r.accountId : "";
       document.getElementById("reserveAmount").focus();
+    }
+
+    function sweepRow(w) {
+      return `
+        <article class="expense-row">
+          <div class="row-head">
+            <strong>Reste de ${escapeHtml(monthName(w.index).toLowerCase())} ${w.year}</strong>
+            <span>${money.format(w.amount)}</span>
+          </div>
+          <small>${escapeHtml(w.date)} · versé automatiquement à la réserve</small>
+        </article>`;
     }
 
     function reserveRow(entry) {
@@ -2606,6 +2801,16 @@
         const editReserve = event.target.closest("[data-edit-reserve]");
         if (editReserve) { startEditReserve(editReserve.dataset.editReserve); return; }
 
+        const editMove = event.target.closest("[data-edit-move]");
+        if (editMove) { startEditMove(editMove.dataset.editMove); return; }
+
+        const deleteMove = event.target.closest("[data-delete-move]");
+        if (deleteMove) {
+          deleteItem("moves", deleteMove.dataset.deleteMove);
+          commit();
+          return;
+        }
+
         const editTransfer = event.target.closest("[data-edit-transfer]");
         if (editTransfer) { startEditTransfer(editTransfer.dataset.editTransfer); return; }
 
@@ -2794,6 +2999,44 @@
         Object.values(state.incomes).forEach(row => {
           if (!row.accountId && numberValue(row.salary) + numberValue(row.bonus) + numberValue(row.other) > 0) { row.accountId = id; row.u = stamp(); }
         });
+        commit();
+      });
+
+      document.getElementById("cancelMoveEdit").addEventListener("click", cancelEdit);
+
+      document.getElementById("addMove").addEventListener("click", () => {
+        const y = state.selectedYear;
+        const m = state.selectedMonth;
+        const edited = editedMove();
+        const skip = edited ? edited.id : undefined;
+        const dir = document.getElementById("moveDir").value === "toReserve" ? "toReserve" : "toBudget";
+        const categoryId = document.getElementById("moveCategory").value;
+        const amount = numberValue(document.getElementById("moveAmount").value);
+        const note = document.getElementById("moveNote").value.trim();
+        if (!amount || amount < 0) { setMoveMessage("Saisis le montant à transférer."); return; }
+        if (dir === "toBudget") {
+          const balance = reserveSummary(y, m, skip).balance;
+          if (amount > balance + 0.005) { setMoveMessage(`La réserve ne contient que ${money.format(Math.max(0, balance))}.`); return; }
+        } else {
+          const s = monthSummary(y, m, { skipMoveId: skip });
+          const row = categoryId ? s.rows.find(r => r.id === categoryId) : null;
+          const room = row ? row.rest : s.rest;
+          if (amount > room + 0.005) {
+            setMoveMessage(`Il ne reste que ${money.format(Math.max(0, room))} ${row ? `dans « ${row.name} »` : "sur le budget de ce mois"}.`);
+            return;
+          }
+        }
+        setMoveMessage("");
+        if (edited) {
+          Object.assign(edited, { dir, amount, note, year: y, month: m });
+          if (categoryId) edited.categoryId = categoryId; else delete edited.categoryId;
+          edited.u = stamp();
+          editing = null;
+        } else {
+          const t = stamp();
+          state.moves.push({ id: uid(), year: y, month: m, dir, amount, ...(categoryId ? { categoryId } : {}), note, c: t, u: t });
+        }
+        clearMoveForm();
         commit();
       });
 
