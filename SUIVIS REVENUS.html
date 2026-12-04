@@ -781,6 +781,16 @@
           <p class="fine" id="receivedHint"></p>
           <p class="fine res-note" id="reserveSpentNote" hidden></p>
         </div>
+        <section class="panel" id="globalPanel">
+          <div class="panel-title">
+            <h2>Situation globale</h2>
+            <span class="hint" id="globalHint"></span>
+          </div>
+          <div class="reserve-balance" id="globalTotal">0</div>
+          <div id="globalList" class="stack"></div>
+          <p class="fine" id="globalCheck"></p>
+          <p class="fine">Tout ce que tu possèdes, réparti en poches : ce qui reste du budget du mois, la réserve (qui contient déjà les restes des mois terminés) et le revenu perçu ce mois-ci, qui financera le mois suivant.</p>
+        </section>
         <section class="panel" id="accountsPanel">
           <div class="panel-title">
             <h2>Comptes</h2>
@@ -1482,6 +1492,27 @@
       };
     }
 
+    // Situation globale = poches : reste du budget du mois en cours + réserve + revenu perçu ce mois (il finance le suivant)
+    // − dépassements des mois terminés (rien ne les compense). On la compare au total réel des comptes.
+    function globalSituation() {
+      const p = startPeriod();
+      const cur = monthSummary(p.year, p.index);
+      const end = p.year * 12 + p.index;
+      let overspent = 0;
+      for (let k = START.year * 12 + START.month; k < end; k++) {
+        const rest = Math.round(monthSummary(Math.floor(k / 12), k % 12).rest * 100) / 100;
+        if (rest < 0) overspent += rest;
+      }
+      const reserve = reserveSummary(p.year, p.index).balance;
+      const pending = incomeTotal(p.year, p.index);
+      const accounts = state.accounts.reduce((sum, acc) => sum + accountBalance(acc).balance, 0);
+      return {
+        p, rest: cur.rest, reserve, pending, overspent,
+        total: cur.rest + reserve + pending + overspent,
+        accounts
+      };
+    }
+
     function accountById(id) {
       return state.accounts.find(a => a.id === id) || null;
     }
@@ -1712,6 +1743,7 @@
         `Perçu en ${monthName(m).toLowerCase()} : ${money.format(summary.received)} → finance ${periodLabel(next, y)}.`;
 
       renderReservePanel();
+      renderGlobal();
 
       document.getElementById("budgetPercentTotal").textContent = `Total ${pct.format(budgetTotalPercent())}`;
       document.getElementById("budgetList").innerHTML = summary.rows.length
@@ -1730,6 +1762,34 @@
       document.getElementById("savingsCompact").innerHTML = state.savings.length
         ? state.savings.map(savingRow).join("")
         : `<div class="empty">Aucun objectif d'épargne.</div>`;
+    }
+
+    function renderGlobal() {
+      const g = globalSituation();
+      const next = nextPeriod(g.p.year, g.p.index);
+      const total = document.getElementById("globalTotal");
+      total.textContent = money.format(g.total);
+      total.className = "reserve-balance" + (g.total < 0 ? " neg" : "");
+      document.getElementById("globalHint").textContent = `au ${frDate(todayISO())}`;
+      const line = (label, value, note) => `
+        <article class="history-row">
+          <div class="row-head"><div><strong>${label}</strong>${note ? `<small>${note}</small>` : ""}</div><span class="${value < 0 ? "bad-text" : ""}">${money.format(value)}</span></div>
+        </article>`;
+      let html = line(`Reste du budget de ${escapeHtml(monthName(g.p.index).toLowerCase())}`, g.rest, "à dépenser ce mois-ci")
+        + line("Réserve", g.reserve, "revenus exceptionnels et restes des mois terminés")
+        + line(`Revenu perçu en ${escapeHtml(monthName(g.p.index).toLowerCase())}`, g.pending, `finance le budget de ${escapeHtml(monthName(next.index).toLowerCase())}`);
+      if (Math.abs(g.overspent) > 0.5) html += line("Dépassements de mois passés", g.overspent, "dépensé au-delà du budget, non compensé");
+      document.getElementById("globalList").innerHTML = html;
+      const check = document.getElementById("globalCheck");
+      if (state.accounts.length && Math.abs(g.accounts) > 0.5) {
+        const gap = Math.round((g.accounts - g.total) * 100) / 100;
+        check.textContent = Math.abs(gap) <= 0.5
+          ? `Vérification : le total des comptes (${money.format(g.accounts)}) correspond.`
+          : `Total des comptes : ${money.format(g.accounts)} — écart de ${gap > 0 ? "+" : "−"}${money.format(Math.abs(gap))}. Il vient en général d'opérations sans compte, d'un solde de départ ou d'un virement oublié.`;
+        check.className = "fine" + (Math.abs(gap) <= 0.5 ? "" : " warn-text");
+      } else {
+        check.textContent = "";
+      }
     }
 
     function renderReservePanel() {
