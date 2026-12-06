@@ -415,7 +415,7 @@
       <div class="card kpi">
         <div class="label">Solde net</div>
         <div class="value mono" id="kpiSolde">—</div>
-        <div class="foot" id="kpiSoldeFoot">Après remboursements créanciers</div>
+        <div class="foot" id="kpiSoldeFoot">Argent réellement sorti déduit (hors reste dû)</div>
       </div>
       <div class="card kpi">
         <div class="label">Reste à verser (achat véhicule)</div>
@@ -1110,11 +1110,13 @@
     var montantVehicule = (state.vehicule && state.vehicule.montantInitial) || 3720000;
     var resteVehicule = montantVehicule - totalRembEmprunt;
 
-    // Un remboursement de dette (total ou partiel) est une sortie d'argent réelle : il rejoint les
-    // dépenses dans le solde net. Seul ce qui reste encore dû continue de peser sur le solde "après dettes".
+    // Le solde net ne compte que l'argent réellement sorti de la caisse à ce jour : dépenses
+    // d'entretien, remboursements déjà versés (prêt véhicule, créanciers, dettes d'exploitation).
+    // Ce qui reste encore dû (véhicule, créanciers, dettes) n'est PAS déduit ici — il reste visible
+    // séparément via "Reste à verser" et "Autres charges en cours", pour ne pas le compter deux fois.
     var soldeBrut = totalRecette - totalDepenses - totalDettesRembourse - totalRembEmprunt;
     var soldeNet = soldeBrut - totalRembCreanciers;
-    var soldeApresDettes = soldeNet - totalDettes;
+    var soldeApresDettes = soldeNet;
     var resteCreanciers = totalSommeCreanciers - totalRembCreanciers;
 
     return { totalRecette:totalRecette, totalDepenses:totalDepenses, totalRembEmprunt:totalRembEmprunt,
@@ -1156,7 +1158,7 @@
     var t = computeTotals();
     document.getElementById('kpiRecette').textContent = money(t.totalRecette);
     document.getElementById('kpiSolde').textContent = money(t.soldeApresDettes);
-    document.getElementById('kpiSoldeFoot').textContent = t.soldeApresDettes>=0 ? "Après créanciers et dettes" : "Négatif — dépenses > recettes";
+    document.getElementById('kpiSoldeFoot').textContent = t.soldeApresDettes>=0 ? "Argent réellement sorti déduit (hors reste dû)" : "Négatif — dépenses > recettes";
     document.getElementById('kpiSolde').style.color = t.soldeApresDettes>=0 ? "" : "var(--bad)";
 
     document.getElementById('kpiReste').textContent = money(t.resteVehicule);
