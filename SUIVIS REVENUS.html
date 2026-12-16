@@ -64,6 +64,7 @@
       top: 0;
       z-index: 10;
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       gap: 10px;
       padding: 16px 0 12px;
       background: linear-gradient(180deg, #d9eee9 0, rgba(217, 238, 233, 0.88) 72%, rgba(217, 238, 233, 0));
@@ -141,13 +142,14 @@
 
     .hero-main {
       display: flex;
+      flex-wrap: wrap;
       align-items: end;
       justify-content: space-between;
       gap: 12px;
     }
 
     .amount {
-      font-size: clamp(2rem, 12vw, 3.3rem);
+      font-size: clamp(1.9rem, 10.5vw, 3.3rem);
       line-height: 0.96;
       font-weight: 780;
       letter-spacing: 0;
@@ -387,6 +389,24 @@
       align-items: center;
     }
 
+    .budget-edit { display: grid; gap: 6px; }
+
+    .fixed-check { display: flex; align-items: center; gap: 8px; }
+
+    .fixed-check input {
+      flex: 0 0 auto;
+      width: 18px;
+      height: 18px;
+      min-height: 0;
+      accent-color: var(--brand);
+    }
+
+    .day-amount { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+    .day-amount b { font-size: 1.5rem; font-weight: 780; line-height: 1.1; }
+    .day-amount span { color: var(--muted); font-size: 0.82rem; }
+
+    #forecastList { display: grid; gap: 10px; }
+
     .edit-row input {
       border: 1px solid var(--line);
       border-radius: 8px;
@@ -578,6 +598,11 @@
       }
 
       #dashboard.active > * { margin-bottom: 0; }
+
+      /* Prévisions : le total sur toute la largeur, puis les postes sur deux colonnes. */
+      #forecast.active { column-count: 1; }
+
+      #forecastList { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
     }
 
     [hidden] { display: none !important; }
@@ -802,6 +827,7 @@
           </div>
           <p class="fine" id="receivedHint"></p>
           <p class="fine res-note" id="reserveSpentNote" hidden></p>
+          <button class="btn" type="button" data-jump="forecast">Prévisions par jour</button>
         </div>
         <section class="panel" id="globalPanel">
           <div class="panel-title">
@@ -967,6 +993,7 @@
             </div>
           </div>
           <p class="fine">Chaque pourcentage s'applique au revenu du mois précédent.</p>
+          <p class="fine">Coche « Dépense fixe » pour un poste payé en une fois (loyer, abonnement) : il ne sera pas découpé par jour dans les prévisions.</p>
           <div id="budgetEditList" class="stack"></div>
           <button class="btn" id="saveBudgets" type="button">Enregistrer</button>
         </section>
@@ -981,6 +1008,19 @@
           <div id="savingEditList" class="stack"></div>
           <button class="btn" id="saveSavings" type="button">Enregistrer</button>
         </section>
+      </section>
+
+      <section id="forecast" class="view" aria-label="Prévisions">
+        <section class="panel">
+          <div class="panel-title">
+            <h2>Prévisions</h2>
+            <span class="hint" id="forecastHint"></span>
+          </div>
+          <div id="forecastTotal" class="stack"></div>
+          <button class="btn secondary" type="button" data-jump="budgets">Choisir les postes fixes</button>
+          <button class="btn secondary" type="button" data-jump="dashboard">Retour à l'accueil</button>
+        </section>
+        <div id="forecastList"></div>
       </section>
 
       <section id="accounts" class="view" aria-label="Comptes">
@@ -1699,6 +1739,7 @@
       renderAccountSelects();
       renderHeader();
       renderDashboard();
+      renderForecast();
       renderMoves();
       renderAccountsSummary();
       renderExpenses();
@@ -1815,6 +1856,133 @@
       } else {
         check.textContent = "";
       }
+    }
+
+    // Prévisions : ce qu'on peut dépenser par jour, poste par poste.
+    // Mois en cours : (reste du poste au début de la journée) / jours restants, aujourd'hui compris.
+    function forecast(year, index) {
+      const s = monthSummary(year, index);
+      const now = new Date();
+      const days = new Date(year, index + 1, 0).getDate();
+      const gap = (year * 12 + index) - (now.getFullYear() * 12 + now.getMonth());
+      const mode = gap < 0 ? "past" : gap > 0 ? "future" : "now";
+      const day = mode === "now" ? now.getDate() : 0;
+      const left = mode === "now" ? days - day + 1 : days;
+      const today = todayISO();
+      const todayList = mode === "now" ? budgetExpenses(year, index).filter(e => e.date === today) : [];
+      const items = s.rows.map(row => {
+        const spentToday = sumAmounts(todayList.filter(e => categoryMatches(e, row)));
+        const allow = mode === "past" ? 0 : Math.max(0, row.rest + spentToday) / left;
+        return {
+          ...row,
+          spentToday,
+          allow,
+          todayLeft: allow - spentToday,
+          tomorrow: left > 1 ? Math.max(0, row.rest) / (left - 1) : 0,
+          planned: row.limit / days,
+          tooFast: mode === "now" && row.spent > row.limit * day / days + 0.5
+        };
+      });
+      const daily = items.filter(r => !r.fixed);
+      const sum = (list, field) => list.reduce((total, r) => total + r[field], 0);
+      const spentToday = sum(daily, "spentToday");
+      const fixedToPay = items.filter(r => r.fixed).reduce((total, r) => total + Math.max(0, r.rest), 0);
+      // Plafond : le total par jour ne dépasse jamais ce qui reste vraiment (postes dépassés compris).
+      const cap = Math.max(0, s.rest + spentToday - fixedToPay) / left;
+      const allowSum = sum(daily, "allow");
+      return {
+        s, mode, days, day, left, items, spentToday, fixedToPay,
+        allow: Math.min(allowSum, cap),
+        capped: mode !== "past" && cap < allowSum - 0.5,
+        planned: sum(daily, "planned"),
+        spent: sum(daily, "spent")
+      };
+    }
+
+    function forecastCard(row, f) {
+      const amount = value => money.format(Math.floor(value + 1e-6));
+      const head = (label, status) => `
+          <div class="row-head">
+            <strong>${escapeHtml(row.name)}</strong>
+            <span class="status ${status}">${label}</span>
+          </div>`;
+      const over = row.rest < -0.5;
+      if (row.fixed) {
+        const label = over ? "Dépassé de" : row.spent > 0 ? "Reste sur ce poste" : "Reste à payer ce mois-ci";
+        return `
+        <article class="budget-row">${head("Dépense fixe", over ? "bad" : "res")}
+          <div class="day-amount"><b class="${over ? "bad-text" : ""}">${money.format(Math.abs(row.rest))}</b><span>${label.toLowerCase()}</span></div>
+          <div class="row-stats">
+            <span>Prévu<b>${money.format(row.limit)}</b></span>
+            <span>Payé<b>${money.format(row.spent)}</b></span>
+          </div>
+        </article>`;
+      }
+      if (f.mode === "past") {
+        return `
+        <article class="budget-row">${head(over ? "Dépassé" : "OK", over ? "bad" : "ok")}
+          <div class="day-amount"><b>${amount(row.spent / f.days)}</b><span>dépensés par jour en moyenne</span></div>
+          <p class="fine">Prévu : ${amount(row.planned)} par jour.</p>
+        </article>`;
+      }
+      const status = over ? ["Dépassé", "bad"] : row.tooFast ? ["Rythme rapide", "warn"] : ["Dans le rythme", "ok"];
+      const when = f.mode === "future" ? "par jour" : f.left === 1 ? "pour aujourd'hui" : `par jour jusqu'au ${f.days}`;
+      const week = f.left > 7 && !over ? `Soit environ ${amount(row.allow * 7)} par semaine.` : "";
+      const notes = [];
+      if (over) notes.push(`Dépassé de ${money.format(-row.rest)} : plus rien à dépenser sur ce poste ce mois-ci.`);
+      if (week) notes.push(week);
+      if (f.mode === "now") notes.push(`Prévu en début de mois : ${amount(row.planned)} par jour.`);
+      if (f.mode === "now" && row.spentToday > 0 && !over && f.left > 1) notes.push(`À partir de demain : ${amount(row.tomorrow)} par jour.`);
+      return `
+        <article class="budget-row">${head(f.mode === "future" ? "Prévision" : status[0], f.mode === "future" ? "res" : status[1])}
+          <div class="day-amount"><b class="${over ? "bad-text" : ""}">${amount(row.allow)}</b><span>${when}</span></div>${f.mode === "now" ? `
+          <div class="row-stats">
+            <span>Dépensé aujourd'hui<b>${money.format(row.spentToday)}</b></span>
+            <span>${row.todayLeft < -0.5 ? "En trop aujourd'hui" : "Reste aujourd'hui"}<b class="${row.todayLeft < -0.5 ? "bad-text" : ""}">${amount(Math.abs(row.todayLeft))}</b></span>
+            <span>Reste du mois<b class="${over ? "bad-text" : ""}">${money.format(row.rest)}</b></span>
+          </div>` : ""}
+          <p class="fine">${notes.join("<br>")}</p>
+        </article>`;
+    }
+
+    function renderForecast() {
+      const y = state.selectedYear;
+      const m = state.selectedMonth;
+      const f = forecast(y, m);
+      const total = document.getElementById("forecastTotal");
+      const list = document.getElementById("forecastList");
+      const amount = value => money.format(Math.floor(value + 1e-6));
+      document.getElementById("forecastHint").textContent = f.mode === "now"
+        ? `${f.left} jour${f.left > 1 ? "s" : ""} restant${f.left > 1 ? "s" : ""}`
+        : `${monthName(m)} ${y}`;
+      if (f.s.revenue <= 0) {
+        total.innerHTML = `<div class="empty">Pas encore de budget pour ${monthName(m).toLowerCase()} ${y} : saisis d'abord le revenu de ${periodLabel(prevPeriod(y, m), y)}.</div>`;
+        list.innerHTML = "";
+        return;
+      }
+      let html;
+      if (f.mode === "past") {
+        html = `<div class="day-amount"><b>${amount(f.spent / f.days)}</b><span>dépensés par jour en moyenne (hors postes fixes)</span></div>
+          <p class="fine">Prévu : ${amount(f.planned)} par jour.</p>`;
+      } else {
+        const todayLeft = f.allow - f.spentToday;
+        html = `<p class="fine">${f.mode === "future" ? "Prévision, hors postes fixes" : "Aujourd'hui, tu peux dépenser (hors postes fixes)"}</p>
+          <div class="day-amount"><b>${amount(f.allow)}</b><span>par jour</span></div>`;
+        if (f.mode === "now") {
+          html += `<div class="row-stats">
+            <span>Dépensé aujourd'hui<b>${money.format(f.spentToday)}</b></span>
+            <span>${todayLeft < -0.5 ? "En trop aujourd'hui" : "Reste aujourd'hui"}<b class="${todayLeft < -0.5 ? "bad-text" : ""}">${amount(Math.abs(todayLeft))}</b></span>
+            <span>${f.left > 7 ? "Par semaine" : "Jusqu'à la fin du mois"}<b>${amount(f.allow * Math.min(7, f.left))}</b></span>
+          </div>`;
+        } else {
+          html += `<p class="fine">Soit environ ${amount(f.allow * 7)} par semaine.</p>`;
+        }
+        if (f.fixedToPay > 0.5) html += `<p class="fine">${money.format(f.fixedToPay)} restent réservés pour les postes fixes.</p>`;
+        if (f.capped) html += `<p class="fine warn-text">Un poste est dépassé : le total a été réduit à ce qui reste vraiment sur le budget du mois.</p>`;
+      }
+      total.innerHTML = html;
+      // Les postes à suivre au jour le jour d'abord, les postes fixes ensuite.
+      list.innerHTML = [...f.items].sort((a, b) => Number(!!a.fixed) - Number(!!b.fixed)).map(row => forecastCard(row, f)).join("");
     }
 
     function renderReservePanel() {
@@ -2338,10 +2506,13 @@
 
       document.getElementById("budgetEditList").innerHTML = state.budgets.length
         ? state.budgets.map(item => `
-          <div class="edit-row">
-            <input data-budget-name="${escapeAttr(item.id)}" value="${escapeAttr(item.name)}" placeholder="Nom">
-            <input data-budget-percent="${escapeAttr(item.id)}" inputmode="decimal" type="number" min="0" max="100" step="1" value="${Math.round(numberValue(item.percent) * 100)}">
-            <button class="icon-btn" data-delete-budget="${escapeAttr(item.id)}" title="Supprimer" type="button">×</button>
+          <div class="budget-edit">
+            <div class="edit-row">
+              <input data-budget-name="${escapeAttr(item.id)}" value="${escapeAttr(item.name)}" placeholder="Nom">
+              <input data-budget-percent="${escapeAttr(item.id)}" inputmode="decimal" type="number" min="0" max="100" step="1" value="${Math.round(numberValue(item.percent) * 100)}">
+              <button class="icon-btn" data-delete-budget="${escapeAttr(item.id)}" title="Supprimer" type="button">×</button>
+            </div>
+            <label class="fixed-check"><input type="checkbox" data-budget-fixed="${escapeAttr(item.id)}"${item.fixed ? " checked" : ""}><span>Dépense fixe</span></label>
           </div>`).join("")
         : `<div class="empty">Aucune catégorie. Ajoutes-en une avec le bouton +.</div>`;
     }
@@ -2451,6 +2622,12 @@
         if (!item) return;
         const percent = numberValue(input.value) / 100;
         if (Math.abs(percent - numberValue(item.percent)) > 1e-9) { item.percent = percent; item.u = stamp(); }
+      });
+      document.querySelectorAll("[data-budget-fixed]").forEach(input => {
+        const item = state.budgets.find(b => b.id === input.dataset.budgetFixed);
+        if (!item || input.checked === !!item.fixed) return;
+        item.fixed = input.checked;
+        item.u = stamp();
       });
     }
 
@@ -3161,6 +3338,13 @@
         if (last) { last.focus(); last.select(); }
       });
 
+      // La case « Dépense fixe » est enregistrée dès qu'on la coche.
+      document.getElementById("budgetEditList").addEventListener("change", event => {
+        if (!event.target.matches("[data-budget-fixed]")) return;
+        commitBudgetEdits();
+        commit();
+      });
+
       document.getElementById("saveBudgets").addEventListener("click", () => {
         commitBudgetEdits();
         commit();
@@ -3236,7 +3420,8 @@
         if (confirm("Effacer les données chiffrées du serveur et arrêter la synchronisation ici ? Si un autre appareil reste synchronisé, il les remettra sur le serveur. Fais-le sur tous tes appareils pour tout supprimer.")) wipeServer();
       });
 
-      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") scheduleSync(200); });
+      // Au retour sur l'appli, le jour a pu changer : on recalcule, puis on synchronise.
+      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { render({ fromSync: true }); scheduleSync(200); } });
       window.addEventListener("online", () => scheduleSync(200));
       window.addEventListener("offline", () => { if (syncEnabled()) setSyncStatus("offline"); });
       setInterval(() => {
