@@ -384,12 +384,25 @@
 
     .edit-row {
       display: grid;
-      grid-template-columns: 1fr 76px 38px;
+      grid-template-columns: minmax(0, 1fr) 100px 38px;
       gap: 8px;
       align-items: center;
     }
 
-    .budget-edit { display: grid; gap: 6px; }
+    .budget-edit { display: grid; gap: 6px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+
+    .budget-options { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+
+    .budget-options select {
+      width: auto;
+      min-height: 36px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 6px 8px;
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 0.82rem;
+    }
 
     .fixed-check { display: flex; align-items: center; gap: 8px; }
 
@@ -997,13 +1010,15 @@
       <section id="budgets" class="view" aria-label="Budgets">
         <section class="panel">
           <div class="panel-title">
-            <h2>Pourcentages</h2>
+            <h2>Répartition</h2>
             <div class="panel-title-actions">
               <span class="hint" id="budgetCheck">Total 100%</span>
               <button class="icon-btn" id="addBudgetCategory" type="button" title="Ajouter une catégorie">+</button>
             </div>
           </div>
-          <p class="fine">Chaque pourcentage s'applique au revenu du mois précédent.</p>
+          <p class="fine">Pour chaque poste, choisis un montant ou un pourcentage. Les montants sont servis en premier ; les pourcentages se partagent ce qui reste du revenu du mois précédent.</p>
+          <p class="fine" id="budgetSplit"></p>
+          <button class="btn secondary" id="balancePercents" type="button" hidden>Ajuster les pourcentages à 100 %</button>
           <p class="fine">Coche « Dépense fixe » pour un poste payé en une fois (loyer, abonnement) : il ne sera pas découpé par jour dans les prévisions.</p>
           <div id="budgetEditList" class="stack"></div>
           <button class="btn" id="saveBudgets" type="button">Enregistrer</button>
@@ -1759,10 +1774,15 @@
       const budget = base + moved;
       const expenses = budgetExpenses(year, index);
       const viaReserveList = monthExpenses(year, index).filter(e => e.fromReserve);
+      // Les postes en montant sont servis en premier ; les pourcentages se partagent ce qui reste.
+      const amountsSum = budgetAmountsTotal();
+      const shared = Math.max(0, base - amountsSum);
       const rows = state.budgets.map(cat => {
         const direct = moves.filter(mv => mv.categoryId === cat.id).reduce((sum, mv) => sum + moveSigned(mv), 0);
-        const shift = spread * numberValue(cat.percent) + direct;
-        const limit = base * numberValue(cat.percent) + shift;
+        const byAmount = cat.mode === "amount";
+        const own = byAmount ? (base > 0 ? numberValue(cat.amount) : 0) : shared * numberValue(cat.percent);
+        const shift = (byAmount ? 0 : spread * numberValue(cat.percent)) + direct;
+        const limit = own + shift;
         const spent = expenses.filter(e => categoryMatches(e, cat)).reduce((sum, e) => sum + numberValue(e.amount), 0);
         const viaReserve = viaReserveList.filter(e => categoryMatches(e, cat)).reduce((sum, e) => sum + numberValue(e.amount), 0);
         const ratio = limit > 0 ? spent / limit : (spent > 0 ? 2 : 0);
@@ -1773,6 +1793,8 @@
       return {
         base,
         moved,
+        amountsSum,
+        shared,
         revenue: budget,
         received: incomeTotal(year, index),
         rows,
@@ -1794,8 +1816,28 @@
       return { revenue, spent, rest: revenue - spent, savingsRate: revenue ? (revenue - spent) / revenue : 0, worstMonth, worstSpent };
     }
 
+    function budgetAmountsTotal() {
+      return state.budgets.reduce((sum, item) => sum + (item.mode === "amount" ? numberValue(item.amount) : 0), 0);
+    }
+
+    // Ramène les pourcentages à 100 % en gardant leurs proportions (nombres entiers).
+    function balancePercents() {
+      const list = state.budgets.filter(b => b.mode !== "amount");
+      const total = list.reduce((sum, b) => sum + numberValue(b.percent), 0);
+      if (!total) return;
+      const parts = list.map(b => {
+        const exact = numberValue(b.percent) / total * 100;
+        return { b, whole: Math.floor(exact + 1e-9), rest: exact - Math.floor(exact + 1e-9) };
+      });
+      let missing = 100 - parts.reduce((sum, p) => sum + p.whole, 0);
+      [...parts].sort((x, y) => y.rest - x.rest).forEach(p => { if (missing > 0) { p.whole += 1; missing -= 1; } });
+      parts.forEach(({ b, whole }) => {
+        if (Math.abs(whole / 100 - numberValue(b.percent)) > 1e-9) { b.percent = whole / 100; b.u = stamp(); }
+      });
+    }
+
     function budgetTotalPercent() {
-      return state.budgets.reduce((sum, item) => sum + numberValue(item.percent), 0);
+      return state.budgets.reduce((sum, item) => sum + (item.mode === "amount" ? 0 : numberValue(item.percent)), 0);
     }
 
     /* ---------- rendu ---------- */
@@ -1888,7 +1930,9 @@
       renderReservePanel();
       renderGlobal();
 
-      document.getElementById("budgetPercentTotal").textContent = `Total ${pct.format(budgetTotalPercent())}`;
+      document.getElementById("budgetPercentTotal").textContent = summary.amountsSum > 0
+        ? `${money.format(summary.amountsSum)} en montants · reste à ${pct.format(budgetTotalPercent())}`
+        : `Total ${pct.format(budgetTotalPercent())}`;
       document.getElementById("budgetList").innerHTML = summary.rows.length
         ? summary.rows.map(budgetRow).join("")
         : `<div class="empty">Aucune catégorie de budget.</div>`;
@@ -2765,19 +2809,44 @@
       const total = budgetTotalPercent();
       const diffPts = Math.round(total * 100) - 100;
       const el = document.getElementById("budgetCheck");
-      el.textContent = diffPts === 0 ? "Total 100%" : `Total ${pct.format(total)} (${diffPts > 0 ? "+" : ""}${diffPts} pts)`;
+      const hasPercent = state.budgets.some(b => b.mode !== "amount");
+      el.textContent = !hasPercent ? "" : diffPts === 0 ? "Pourcentages : 100 %" : `Pourcentages : ${pct.format(total)} (${diffPts > 0 ? "+" : ""}${diffPts} pts)`;
       el.className = "hint" + (diffPts === 0 ? "" : Math.abs(diffPts) <= 5 ? " warn-text" : " bad-text");
+      document.getElementById("balancePercents").hidden = !hasPercent || diffPts === 0 || total <= 0;
+
+      const y = state.selectedYear;
+      const m = state.selectedMonth;
+      const summary = monthSummary(y, m);
+      const split = document.getElementById("budgetSplit");
+      const tooMuch = summary.base > 0 && summary.amountsSum > summary.base;
+      split.textContent = summary.amountsSum <= 0 ? ""
+        : summary.base <= 0 ? `Montants fixés : ${money.format(summary.amountsSum)}.`
+        : tooMuch ? `Attention : les montants (${money.format(summary.amountsSum)}) dépassent le revenu (${money.format(summary.base)}) de ${money.format(summary.amountsSum - summary.base)}. Il ne reste rien pour les pourcentages.`
+        : `Pour ${monthName(m).toLowerCase()} : ${money.format(summary.base)} de revenu, ${money.format(summary.amountsSum)} en montants, reste à partager ${money.format(summary.shared)}.`;
+      split.className = "fine" + (tooMuch ? " bad-text" : "");
 
       document.getElementById("budgetEditList").innerHTML = state.budgets.length
-        ? state.budgets.map(item => `
+        ? state.budgets.map(item => {
+          const byAmount = item.mode === "amount";
+          const row = summary.rows.find(r => r.id === item.id);
+          const value = byAmount ? (numberValue(item.amount) || "") : Math.round(numberValue(item.percent) * 100);
+          return `
           <div class="budget-edit">
             <div class="edit-row">
               <input data-budget-name="${escapeAttr(item.id)}" value="${escapeAttr(item.name)}" placeholder="Nom">
-              <input data-budget-percent="${escapeAttr(item.id)}" inputmode="decimal" type="number" min="0" max="100" step="1" value="${Math.round(numberValue(item.percent) * 100)}">
+              <input data-budget-value="${escapeAttr(item.id)}" data-mode="${byAmount ? "amount" : "percent"}" aria-label="${byAmount ? "Montant" : "Pourcentage"}" inputmode="decimal" type="number" min="0" step="${byAmount ? "any" : "1"}" value="${value}">
               <button class="icon-btn" data-delete-budget="${escapeAttr(item.id)}" title="Supprimer" type="button">×</button>
             </div>
-            <label class="fixed-check"><input type="checkbox" data-budget-fixed="${escapeAttr(item.id)}"${item.fixed ? " checked" : ""}><span>Dépense fixe</span></label>
-          </div>`).join("")
+            <div class="budget-options">
+              <select data-budget-mode="${escapeAttr(item.id)}" aria-label="Montant ou pourcentage">
+                <option value="percent"${byAmount ? "" : " selected"}>en %</option>
+                <option value="amount"${byAmount ? " selected" : ""}>en montant</option>
+              </select>
+              ${!byAmount && summary.base > 0 && row ? `<span class="hint">= ${money.format(row.limit - row.shift)}</span>` : ""}
+              <label class="fixed-check"><input type="checkbox" data-budget-fixed="${escapeAttr(item.id)}"${item.fixed ? " checked" : ""}><span>Dépense fixe</span></label>
+            </div>
+          </div>`;
+        }).join("")
         : `<div class="empty">Aucune catégorie. Ajoutes-en une avec le bouton +.</div>`;
     }
 
@@ -2882,9 +2951,14 @@
         const name = input.value.trim() || item.name;
         if (name !== item.name) { item.name = name; item.u = stamp(); }
       });
-      document.querySelectorAll("[data-budget-percent]").forEach(input => {
-        const item = state.budgets.find(b => b.id === input.dataset.budgetPercent);
+      document.querySelectorAll("[data-budget-value]").forEach(input => {
+        const item = state.budgets.find(b => b.id === input.dataset.budgetValue);
         if (!item) return;
+        if (input.dataset.mode === "amount") {
+          const amount = Math.max(0, numberValue(input.value));
+          if (amount !== numberValue(item.amount)) { item.amount = amount; item.u = stamp(); }
+          return;
+        }
         const percent = numberValue(input.value) / 100;
         if (Math.abs(percent - numberValue(item.percent)) > 1e-9) { item.percent = percent; item.u = stamp(); }
       });
@@ -3603,10 +3677,35 @@
         if (last) { last.focus(); last.select(); }
       });
 
-      // La case « Dépense fixe » est enregistrée dès qu'on la coche.
+      // Case « Dépense fixe » et type montant/pourcentage : enregistrés dès qu'on les change.
       document.getElementById("budgetEditList").addEventListener("change", event => {
-        if (!event.target.matches("[data-budget-fixed]")) return;
+        const target = event.target;
+        if (target.matches("[data-budget-mode]")) {
+          commitBudgetEdits();
+          const item = state.budgets.find(b => b.id === target.dataset.budgetMode);
+          if (!item) return;
+          if (target.value === "amount") {
+            // On part de la limite actuelle : rien ne change tant qu'on ne modifie pas le montant.
+            const summary = monthSummary(state.selectedYear, state.selectedMonth);
+            const row = summary.rows.find(r => r.id === item.id);
+            // Pourcentages pas encore réajustés (un autre poste vient de passer en montant) : on reprend sa part du revenu.
+            const balanced = Math.round(budgetTotalPercent() * 100) === 100;
+            const current = balanced && row ? row.limit - row.shift : summary.base * numberValue(item.percent);
+            if (!(numberValue(item.amount) > 0)) item.amount = Math.max(0, Math.round(current));
+            item.mode = "amount";
+          } else {
+            item.mode = "percent";
+          }
+          item.u = stamp();
+          commit();
+          return;
+        }
+        if (target.matches("[data-budget-fixed]")) { commitBudgetEdits(); commit(); }
+      });
+
+      document.getElementById("balancePercents").addEventListener("click", () => {
         commitBudgetEdits();
+        balancePercents();
         commit();
       });
 
