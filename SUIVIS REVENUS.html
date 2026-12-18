@@ -861,7 +861,7 @@
           <div class="reserve-balance" id="globalTotal">0</div>
           <div id="globalList" class="stack"></div>
           <p class="fine" id="globalCheck"></p>
-          <p class="fine">Tout ce que tu possèdes, réparti en poches : ce qui reste du budget du mois, la réserve (qui contient déjà les restes des mois terminés) et le revenu perçu ce mois-ci, qui financera le mois suivant.</p>
+          <p class="fine">Tout ce que tu possèdes, réparti en poches : ce qui reste du budget du mois, la réserve (qui contient déjà les restes des mois terminés, et dont les dépassements sont déduits), l'argent mis de côté pour tes objectifs et le revenu perçu ce mois-ci, qui financera le mois suivant.</p>
         </section>
         <section class="panel" id="accountsPanel">
           <div class="panel-title">
@@ -880,7 +880,7 @@
           </div>
           <div class="reserve-balance" id="reserveBalance">0</div>
           <p class="fine" id="reserveMonth"></p>
-          <p class="fine">Revenus exceptionnels, restes des mois terminés et sommes mises de côté, moins les dépenses payées par la réserve et les transferts vers le budget.</p>
+          <p class="fine">Revenus exceptionnels et restes des mois terminés, moins les dépassements des mois terminés, les dépenses payées par la réserve, les transferts vers le budget et les versements à l'épargne.</p>
           <details class="fold" id="moveDetails">
             <summary><h2 id="moveFormTitle">Transférer réserve ↔ budget</h2></summary>
             <div class="fold-body">
@@ -1017,7 +1017,12 @@
             </div>
           </div>
           <p class="fine">Pour chaque poste, choisis un montant ou un pourcentage. Les montants sont servis en premier ; les pourcentages se partagent ce qui reste du revenu du mois précédent.</p>
+          <p class="fine" id="budgetFrom"></p>
           <p class="fine" id="budgetSplit"></p>
+          <div id="orphanBox" class="stack" hidden>
+            <p class="fine warn-text" id="orphanText"></p>
+            <button class="btn secondary" id="orphanFix" type="button"></button>
+          </div>
           <button class="btn secondary" id="balancePercents" type="button" hidden>Ajuster les pourcentages à 100 %</button>
           <p class="fine">Coche « Dépense fixe » pour un poste payé en une fois (loyer, abonnement) : il ne sera pas découpé par jour dans les prévisions.</p>
           <div id="budgetEditList" class="stack"></div>
@@ -1026,6 +1031,23 @@
       </section>
 
       <section id="savings" class="view" aria-label="Épargne">
+        <section class="panel" id="depositPanel">
+          <div class="panel-title">
+            <h2 id="depositTitle">Verser à un objectif</h2>
+            <span class="hint" id="depositHint"></span>
+          </div>
+          <p class="fine">L'argent versé sort de la réserve : il n'est plus compté comme disponible. Pour épargner chaque mois, laisse le reste du budget passer dans la réserve, puis verse-le ici.</p>
+          <div class="form-row"><label>Objectif</label><select id="depositGoal"></select></div>
+          <div class="grid-2">
+            <div class="form-row"><label>Montant</label><input id="depositAmount" type="number" min="0" step="any" inputmode="decimal"></div>
+            <div class="form-row"><label>Date</label><input id="depositDate" type="date"></div>
+          </div>
+          <div class="form-row"><label>Note (facultatif)</label><input id="depositNote" placeholder="Ex. prime de novembre"></div>
+          <p class="fine bad-text" id="depositMsg" hidden></p>
+          <button class="btn" id="addDeposit" type="button">Verser</button>
+          <button class="btn secondary" id="cancelDepositEdit" type="button" hidden>Annuler la modification</button>
+          <div id="depositList" class="stack"></div>
+        </section>
         <section class="panel">
           <div class="panel-title">
             <h2>Objectifs</h2>
@@ -1279,9 +1301,13 @@
 
     /* ---------- utilitaires ---------- */
 
+    // Les modifications sont datées à l'heure du serveur (écart mesuré à chaque synchro) : si l'horloge
+    // d'un appareil est déréglée, c'est quand même la vraie dernière modification qui gagne.
+    const CLOCK_KEY = "suivi-revenus-clock";
+    let clockOffset = (() => { try { return Number(localStorage.getItem(CLOCK_KEY)) || 0; } catch { return 0; } })();
     let lastStamp = 0;
     function stamp() {
-      lastStamp = Math.max(Date.now(), lastStamp + 1);
+      lastStamp = Math.max(Date.now() + clockOffset, lastStamp + 1);
       return lastStamp;
     }
 
@@ -1327,6 +1353,7 @@
     let moneyFormat = makeMoneyFormat("EUR");
     const money = { format: value => moneyFormat.format(value) };
     const pct = new Intl.NumberFormat("fr-FR", { style: "percent", maximumFractionDigits: 0 });
+    const pctFine = new Intl.NumberFormat("fr-FR", { style: "percent", maximumFractionDigits: 1 });
 
     function monthName(index) {
       const m = MONTHS[index];
@@ -1361,7 +1388,8 @@
 
     // Listes d'éléments synchronisées (chacune : id, créé c, modifié u ; suppressions par pierres tombales).
     // moves = transferts entre la réserve et le budget d'un mois (sens "toBudget" ou "toReserve").
-    const LIST_KEYS = ["budgets", "expenses", "reserve", "savings", "accounts", "transfers", "adjustments", "moves"];
+    // deposits = sommes versées de la réserve vers un objectif d'épargne.
+    const LIST_KEYS = ["budgets", "expenses", "reserve", "savings", "accounts", "transfers", "adjustments", "moves", "deposits"];
 
     function pad2(n) { return String(n).padStart(2, "0"); }
 
@@ -1407,9 +1435,11 @@
         transfers: [],
         adjustments: [],
         moves: [],
+        deposits: [],
         deleted: {},
         settings: { currency: "EUR", u: 0 },
         lastAccount: "",
+        lastSeen: "",
         lastBackup: null
       };
     }
@@ -1487,8 +1517,8 @@
     function deriveYears(s) {
       const years = new Set(Array.isArray(s.years) ? s.years : []);
       Object.keys(s.incomes || {}).forEach(key => {
-        const y = parseInt(key.split("-")[0], 10);
-        if (Number.isInteger(y)) years.add(y);
+        const [y, m] = key.split("-").map(n => parseInt(n, 10));
+        if (Number.isInteger(y)) { years.add(y); if (m === 11) years.add(y + 1); }
       });
       (s.expenses || []).forEach(e => {
         const y = parseInt(String(e.date || "").slice(0, 4), 10);
@@ -1502,11 +1532,15 @@
         const y = Number(mv.year);
         if (Number.isInteger(y)) years.add(y);
       });
+      (s.deposits || []).forEach(d => {
+        const y = parseInt(String(d.date || "").slice(0, 4), 10);
+        if (Number.isInteger(y)) years.add(y);
+      });
       [...(s.transfers || []), ...(s.adjustments || [])].forEach(item => {
         const y = parseInt(String(item.date || "").slice(0, 4), 10);
         if (Number.isInteger(y)) years.add(y);
       });
-      if (!years.size) years.add(startPeriod().year);
+      years.add(startPeriod().year);
       return [...years].sort((a, b) => a - b);
     }
 
@@ -1523,6 +1557,7 @@
             selectedYear: Number.isInteger(parsed.selectedYear) ? parsed.selectedYear : base.selectedYear,
             selectedMonth: Number.isInteger(parsed.selectedMonth) ? parsed.selectedMonth : base.selectedMonth,
             lastBackup: parsed.lastBackup || null,
+            lastSeen: typeof parsed.lastSeen === "string" ? parsed.lastSeen : "",
             lastAccount: typeof parsed.lastAccount === "string" ? parsed.lastAccount : ""
           };
           // Données créées avant les comptes : on met les deux comptes par défaut.
@@ -1603,7 +1638,8 @@
       return sumAmounts(list.filter(mv => mv.dir === dir));
     }
 
-    // Reste positif d'un mois TERMINÉ : il passe tout seul dans la réserve au 1er du mois suivant.
+    // Reste d'un mois TERMINÉ : s'il est positif il passe tout seul dans la réserve au 1er du mois suivant ;
+    // s'il est négatif (dépassement), il en est prélevé le même jour.
     // Calculé (jamais enregistré) : si tu corriges une ancienne dépense, la réserve suit.
     function reserveSweeps() {
       const now = new Date();
@@ -1613,7 +1649,7 @@
         const year = Math.floor(k / 12);
         const index = k % 12;
         const rest = Math.round(monthSummary(year, index).rest * 100) / 100;
-        if (rest > 0) {
+        if (Math.abs(rest) >= 0.005) {
           const n = nextPeriod(year, index);
           out.push({ year, index, amount: rest, date: `${n.year}-${pad2(n.index + 1)}-01` });
         }
@@ -1621,50 +1657,84 @@
       return out;
     }
 
-    // Réserve = revenus exceptionnels + restes des mois terminés + sommes mises de côté
-    //           − dépenses payées par la réserve − transferts vers le budget (cumul, tous mois confondus).
-    function reserveSummary(year, index, skipMoveId) {
+    // Versements vers les objectifs d'épargne (un versement dont l'objectif a disparu est ignoré).
+    function activeDeposits(skipId) {
+      const goals = new Set(state.savings.map(g => g.id));
+      return state.deposits.filter(d => d.id !== skipId && goals.has(d.goalId));
+    }
+
+    function savingPaid(goal) {
+      return numberValue(goal.paid) + sumAmounts(state.deposits.filter(d => d.goalId === goal.id));
+    }
+
+    const positive = list => list.filter(w => w.amount > 0);
+    const negative = list => list.filter(w => w.amount < 0).map(w => ({ ...w, amount: -w.amount }));
+
+    // Réserve = revenus exceptionnels + restes des mois terminés − dépassements des mois terminés
+    //           − dépenses payées par la réserve − transferts vers le budget − versements à l'épargne
+    //           (cumul, tous mois confondus).
+    function reserveSummary(year, index, skipMoveId, skipDepositId) {
       const sweeps = reserveSweeps();
       const moves = state.moves.filter(mv => mv.id !== skipMoveId);
+      const deposits = activeDeposits(skipDepositId);
       const monthMv = moves.filter(mv => Number(mv.year) === year && Number(mv.month) === index);
       const prefix = monthDatePrefix(year, index);
+      const monthSweeps = sweeps.filter(w => w.date.startsWith(prefix));
       const reserveOut = state.expenses.filter(e => e.fromReserve);
       return {
         balance: sumAmounts(state.reserve) + sumAmounts(sweeps) + sumMoves(moves, "toReserve")
-          - sumAmounts(reserveOut) - sumMoves(moves, "toBudget"),
-        monthIn: sumAmounts(reserveEntries(year, index)) + sumAmounts(sweeps.filter(w => w.date.startsWith(prefix))) + sumMoves(monthMv, "toReserve"),
+          - sumAmounts(reserveOut) - sumMoves(moves, "toBudget") - sumAmounts(deposits),
+        monthIn: sumAmounts(reserveEntries(year, index)) + sumAmounts(positive(monthSweeps)) + sumMoves(monthMv, "toReserve"),
         monthOut: sumAmounts(monthExpenses(year, index).filter(e => e.fromReserve)) + sumMoves(monthMv, "toBudget")
+          + sumAmounts(negative(monthSweeps)) + sumAmounts(deposits.filter(d => String(d.date || "").startsWith(prefix)))
       };
     }
 
     function reserveYear(year) {
       const prefix = `${year}-`;
       const moves = state.moves.filter(mv => Number(mv.year) === year);
+      const sweeps = reserveSweeps().filter(w => w.date.startsWith(prefix));
       return {
         inn: sumAmounts(state.reserve.filter(r => String(r.date || "").startsWith(prefix)))
-          + sumAmounts(reserveSweeps().filter(w => w.date.startsWith(prefix))) + sumMoves(moves, "toReserve"),
+          + sumAmounts(positive(sweeps)) + sumMoves(moves, "toReserve"),
         out: sumAmounts(state.expenses.filter(e => e.fromReserve && String(e.date || "").startsWith(prefix))) + sumMoves(moves, "toBudget")
+          + sumAmounts(negative(sweeps)) + sumAmounts(activeDeposits().filter(d => String(d.date || "").startsWith(prefix)))
       };
     }
 
-    // Situation globale = poches : reste du budget du mois en cours + réserve + revenu perçu ce mois (il finance le suivant)
-    // − dépassements des mois terminés (rien ne les compense). On la compare au total réel des comptes.
+    // Situation globale = poches : reste du budget du mois en cours + réserve (dépassements des mois terminés déduits)
+    // + argent mis de côté pour des objectifs + revenu perçu ce mois (il finance le suivant).
+    // On la compare au total réel des comptes ; les causes d'écart connues sont détaillées.
     function globalSituation() {
       const p = startPeriod();
       const cur = monthSummary(p.year, p.index);
-      const end = p.year * 12 + p.index;
-      let overspent = 0;
-      for (let k = START.year * 12 + START.month; k < end; k++) {
-        const rest = Math.round(monthSummary(Math.floor(k / 12), k % 12).rest * 100) / 100;
-        if (rest < 0) overspent += rest;
-      }
       const reserve = reserveSummary(p.year, p.index).balance;
       const pending = incomeTotal(p.year, p.index);
+      const savings = sumAmounts(activeDeposits());
       const accounts = state.accounts.reduce((sum, acc) => sum + accountBalance(acc).balance, 0);
+      // Causes d'écart : corrections de solde, soldes de départ, revenus déjà compris dans un solde de départ.
+      const today = todayISO();
+      const curKey = p.year * 12 + p.index;
+      const firstKey = START.year * 12 + START.month - 1;
+      let adjustments = 0;
+      let openings = 0;
+      let included = 0;
+      state.accounts.forEach(acc => {
+        const since = accountSince(acc);
+        openings += numberValue(acc.opening);
+        state.adjustments.forEach(a => { if (a.accountId === acc.id && a.date >= since && a.date <= today) adjustments += numberValue(a.amount); });
+        if (numberValue(acc.opening) === 0) return;
+        Object.entries(state.incomes).forEach(([key, row]) => {
+          if (row.accountId !== acc.id) return;
+          const [y, m] = key.split("-").map(Number);
+          if (y * 12 + m < firstKey || y * 12 + m > curKey || `${y}-${pad2(m + 1)}-01` >= since) return;
+          included += numberValue(row.salary) + numberValue(row.bonus) + numberValue(row.other);
+        });
+      });
       return {
-        p, rest: cur.rest, reserve, pending, overspent,
-        total: cur.rest + reserve + pending + overspent,
-        accounts
+        p, rest: cur.rest, reserve, pending, savings,
+        total: cur.rest + reserve + pending + savings,
+        accounts, adjustments, openings, included
       };
     }
 
@@ -1745,6 +1815,54 @@
       return n;
     }
 
+    /* ---------- réglages des postes : valables à partir d'un mois ---------- */
+
+    // Chaque poste a des réglages de base (mode, percent, amount) et, au besoin, des changements datés
+    // rules: [{ from: "2027-03", mode, percent, amount }]. Changer un poste en mars ne touche pas les mois d'avant.
+    function periodKey(year, index) { return year * 12 + index; }
+    function ruleKey(from) {
+      const [y, m] = String(from).split("-").map(Number);
+      return y * 12 + (m - 1);
+    }
+    function ruleValues(r) {
+      return { mode: r.mode === "amount" ? "amount" : "percent", percent: numberValue(r.percent), amount: numberValue(r.amount) };
+    }
+
+    function budgetRule(cat, year, index) {
+      const key = periodKey(year, index);
+      let rule = ruleValues(cat);
+      (Array.isArray(cat.rules) ? [...cat.rules] : [])
+        .sort((a, b) => ruleKey(a.from) - ruleKey(b.from))
+        .forEach(r => { if (ruleKey(r.from) <= key) rule = ruleValues(r); });
+      return rule;
+    }
+
+    // Enregistre un changement à partir du mois donné (ou dans les réglages de base pour le mois de départ).
+    function setBudgetRule(cat, year, index, patch) {
+      const next = { ...budgetRule(cat, year, index), ...patch };
+      const key = periodKey(year, index);
+      const rules = Array.isArray(cat.rules) ? cat.rules : [];
+      if (key <= periodKey(START.year, START.month) && !rules.some(r => ruleKey(r.from) <= key)) {
+        cat.mode = next.mode;
+        cat.percent = next.percent;
+        cat.amount = next.amount;
+      } else {
+        const from = `${year}-${pad2(index + 1)}`;
+        cat.rules = rules.filter(r => r.from !== from).concat({ from, ...next });
+      }
+      cat.u = stamp();
+    }
+
+    // Le poste de repli pour ranger des dépenses : « Autres », sinon le premier poste restant.
+    function fallbackBudget(exceptId) {
+      const list = state.budgets.filter(b => b.id !== exceptId);
+      return list.find(b => b.id === "default-autres" || b.name === "Autres") || list[0] || null;
+    }
+
+    function orphanExpenses() {
+      return state.expenses.filter(e => !state.budgets.some(b => categoryMatches(e, b)));
+    }
+
     function categoryMatches(expense, budget) {
       if (expense.categoryId) return expense.categoryId === budget.id;
       return expense.category === budget.name;
@@ -1775,19 +1893,27 @@
       const expenses = budgetExpenses(year, index);
       const viaReserveList = monthExpenses(year, index).filter(e => e.fromReserve);
       // Les postes en montant sont servis en premier ; les pourcentages se partagent ce qui reste.
-      const amountsSum = budgetAmountsTotal();
+      const rules = state.budgets.map(cat => budgetRule(cat, year, index));
+      const amountsSum = rules.reduce((sum, r) => sum + (r.mode === "amount" ? r.amount : 0), 0);
       const shared = Math.max(0, base - amountsSum);
-      const rows = state.budgets.map(cat => {
+      // Part de chaque poste dans un transfert « toutes catégories » : selon les pourcentages ;
+      // s'il n'y en a aucun (tout en montant), selon les montants ; à défaut, à parts égales.
+      let weights = rules.map(r => (r.mode === "amount" ? 0 : r.percent));
+      if (!(weights.reduce((a, b) => a + b, 0) > 0)) weights = rules.map(r => (r.mode === "amount" ? r.amount : 0));
+      if (!(weights.reduce((a, b) => a + b, 0) > 0)) weights = rules.map(() => 1);
+      const weightSum = weights.reduce((a, b) => a + b, 0);
+      const rows = state.budgets.map((cat, i) => {
         const direct = moves.filter(mv => mv.categoryId === cat.id).reduce((sum, mv) => sum + moveSigned(mv), 0);
-        const byAmount = cat.mode === "amount";
-        const own = byAmount ? (base > 0 ? numberValue(cat.amount) : 0) : shared * numberValue(cat.percent);
-        const shift = (byAmount ? 0 : spread * numberValue(cat.percent)) + direct;
+        const rule = rules[i];
+        const byAmount = rule.mode === "amount";
+        const own = byAmount ? (base > 0 ? rule.amount : 0) : shared * rule.percent;
+        const shift = (weightSum > 0 ? spread * weights[i] / weightSum : 0) + direct;
         const limit = own + shift;
         const spent = expenses.filter(e => categoryMatches(e, cat)).reduce((sum, e) => sum + numberValue(e.amount), 0);
         const viaReserve = viaReserveList.filter(e => categoryMatches(e, cat)).reduce((sum, e) => sum + numberValue(e.amount), 0);
         const ratio = limit > 0 ? spent / limit : (spent > 0 ? 2 : 0);
         const status = ratio > 1 ? "bad" : ratio >= 0.8 ? "warn" : "ok";
-        return { ...cat, limit, spent, rest: limit - spent, ratio, status, shift, viaReserve };
+        return { ...cat, ...rule, limit, spent, rest: limit - spent, ratio, status, shift, viaReserve };
       });
       const totalSpent = expenses.reduce((sum, e) => sum + numberValue(e.amount), 0);
       return {
@@ -1816,28 +1942,34 @@
       return { revenue, spent, rest: revenue - spent, savingsRate: revenue ? (revenue - spent) / revenue : 0, worstMonth, worstSpent };
     }
 
-    function budgetAmountsTotal() {
-      return state.budgets.reduce((sum, item) => sum + (item.mode === "amount" ? numberValue(item.amount) : 0), 0);
+    function budgetAmountsTotal(year = state.selectedYear, index = state.selectedMonth) {
+      return state.budgets.reduce((sum, item) => {
+        const r = budgetRule(item, year, index);
+        return sum + (r.mode === "amount" ? r.amount : 0);
+      }, 0);
     }
 
-    // Ramène les pourcentages à 100 % en gardant leurs proportions (nombres entiers).
-    function balancePercents() {
-      const list = state.budgets.filter(b => b.mode !== "amount");
-      const total = list.reduce((sum, b) => sum + numberValue(b.percent), 0);
+    // Ramène les pourcentages du mois à 100 % en gardant leurs proportions (nombres entiers).
+    function balancePercents(year = state.selectedYear, index = state.selectedMonth) {
+      const list = state.budgets.map(b => ({ b, r: budgetRule(b, year, index) })).filter(x => x.r.mode !== "amount");
+      const total = list.reduce((sum, x) => sum + x.r.percent, 0);
       if (!total) return;
-      const parts = list.map(b => {
-        const exact = numberValue(b.percent) / total * 100;
-        return { b, whole: Math.floor(exact + 1e-9), rest: exact - Math.floor(exact + 1e-9) };
+      const parts = list.map(({ b, r }) => {
+        const exact = r.percent / total * 100;
+        return { b, r, whole: Math.floor(exact + 1e-9), rest: exact - Math.floor(exact + 1e-9) };
       });
       let missing = 100 - parts.reduce((sum, p) => sum + p.whole, 0);
       [...parts].sort((x, y) => y.rest - x.rest).forEach(p => { if (missing > 0) { p.whole += 1; missing -= 1; } });
-      parts.forEach(({ b, whole }) => {
-        if (Math.abs(whole / 100 - numberValue(b.percent)) > 1e-9) { b.percent = whole / 100; b.u = stamp(); }
+      parts.forEach(({ b, r, whole }) => {
+        if (Math.abs(whole / 100 - r.percent) > 1e-9) setBudgetRule(b, year, index, { percent: whole / 100 });
       });
     }
 
-    function budgetTotalPercent() {
-      return state.budgets.reduce((sum, item) => sum + (item.mode === "amount" ? 0 : numberValue(item.percent)), 0);
+    function budgetTotalPercent(year = state.selectedYear, index = state.selectedMonth) {
+      return state.budgets.reduce((sum, item) => {
+        const r = budgetRule(item, year, index);
+        return sum + (r.mode === "amount" ? 0 : r.percent);
+      }, 0);
     }
 
     /* ---------- rendu ---------- */
@@ -1860,6 +1992,7 @@
       renderCheck();
       renderQuick();
       renderMoves();
+      renderDeposits();
       renderAccountsSummary();
       renderExpenses();
       if (!skipForms) {
@@ -1931,8 +2064,8 @@
       renderGlobal();
 
       document.getElementById("budgetPercentTotal").textContent = summary.amountsSum > 0
-        ? `${money.format(summary.amountsSum)} en montants · reste à ${pct.format(budgetTotalPercent())}`
-        : `Total ${pct.format(budgetTotalPercent())}`;
+        ? `${money.format(summary.amountsSum)} en montants · reste à ${pctFine.format(budgetTotalPercent(y, m))}`
+        : `Total ${pctFine.format(budgetTotalPercent(y, m))}`;
       document.getElementById("budgetList").innerHTML = summary.rows.length
         ? summary.rows.map(budgetRow).join("")
         : `<div class="empty">Aucune catégorie de budget.</div>`;
@@ -1944,7 +2077,7 @@
         : `<div class="empty">Aucune dépense pour ce mois.</div>`;
 
       const totalTarget = state.savings.reduce((sum, item) => sum + numberValue(item.target), 0);
-      const totalPaid = state.savings.reduce((sum, item) => sum + numberValue(item.paid), 0);
+      const totalPaid = state.savings.reduce((sum, item) => sum + savingPaid(item), 0);
       document.getElementById("savingsTotal").textContent = totalTarget ? pct.format(totalPaid / totalTarget) : "0%";
       document.getElementById("savingsCompact").innerHTML = state.savings.length
         ? state.savings.map(savingRow).join("")
@@ -1963,17 +2096,25 @@
           <div class="row-head"><div><strong>${label}</strong>${note ? `<small>${note}</small>` : ""}</div><span class="${value < 0 ? "bad-text" : ""}">${money.format(value)}</span></div>
         </article>`;
       let html = line(`Reste du budget de ${escapeHtml(monthName(g.p.index).toLowerCase())}`, g.rest, "à dépenser ce mois-ci")
-        + line("Réserve", g.reserve, "revenus exceptionnels et restes des mois terminés")
+        + line("Réserve", g.reserve, "revenus exceptionnels et restes des mois terminés, dépassements déduits")
         + line(`Revenu perçu en ${escapeHtml(monthName(g.p.index).toLowerCase())}`, g.pending, `finance le budget de ${escapeHtml(monthName(next.index).toLowerCase())}`);
-      if (Math.abs(g.overspent) > 0.5) html += line("Dépassements de mois passés", g.overspent, "dépensé au-delà du budget, non compensé");
+      if (g.savings > 0.5) html += line("Épargne (objectifs)", g.savings, "versé depuis la réserve");
       document.getElementById("globalList").innerHTML = html;
       const check = document.getElementById("globalCheck");
       if (state.accounts.length && Math.abs(g.accounts) > 0.5) {
         const gap = Math.round((g.accounts - g.total) * 100) / 100;
+        const signed = v => `${v > 0 ? "+" : "−"}${money.format(Math.abs(v))}`;
+        const parts = [];
+        if (Math.abs(g.adjustments) > 0.5) parts.push(`corrections de solde ${signed(g.adjustments)}`);
+        if (Math.abs(g.openings) > 0.5) parts.push(`soldes de départ ${signed(g.openings)}`);
+        if (Math.abs(g.included) > 0.5) parts.push(`revenus déjà compris dans ces soldes de départ ${signed(-g.included)}`);
+        const other = Math.round((gap - g.adjustments - g.openings + g.included) * 100) / 100;
         check.textContent = Math.abs(gap) <= 0.5
           ? `Vérification : le total des comptes (${money.format(g.accounts)}) correspond.`
-          : `Total des comptes : ${money.format(g.accounts)} — écart de ${gap > 0 ? "+" : "−"}${money.format(Math.abs(gap))}. Il vient en général d'opérations sans compte, d'un solde de départ ou d'un virement oublié.`;
-        check.className = "fine" + (Math.abs(gap) <= 0.5 ? "" : " warn-text");
+          : `Total des comptes : ${money.format(g.accounts)} — écart de ${signed(gap)}.`
+            + (parts.length ? ` Il s'explique par : ${parts.join(", ")}.` : "")
+            + (Math.abs(other) > 0.5 ? ` Reste ${signed(other)} : opérations sans compte, ou virement oublié.` : "");
+        check.className = "fine" + (Math.abs(gap) <= 0.5 || Math.abs(other) <= 0.5 ? "" : " warn-text");
       } else {
         check.textContent = "";
       }
@@ -2360,7 +2501,7 @@
 
     function savingRow(item) {
       const target = numberValue(item.target);
-      const paid = numberValue(item.paid);
+      const paid = savingPaid(item);
       const ratio = target ? paid / target : 0;
       return `
         <article class="saving-row">
@@ -2559,7 +2700,7 @@
 
     // Boutons et titres selon qu'on ajoute ou qu'on modifie ; abandonne si la ligne a disparu (suppression, synchro).
     function renderEditModes() {
-      if (editing && !(editedExpense() || editedReserve() || editedTransfer() || editedMove())) editing = null;
+      if (editing && !(editedExpense() || editedReserve() || editedTransfer() || editedMove() || editedDeposit())) editing = null;
       const expenseOn = !!editedExpense();
       document.getElementById("expenseFormTitle").textContent = expenseOn ? "Modifier la dépense" : "Nouvelle dépense";
       document.getElementById("addExpense").textContent = expenseOn ? "Enregistrer les modifications" : "Ajouter";
@@ -2639,6 +2780,7 @@
       if (editing && editing.kind === "expense") clearExpenseForm();
       if (editing && editing.kind === "reserve") clearReserveForm();
       if (editing && editing.kind === "transfer") clearTransferForm();
+      if (editing && editing.kind === "deposit") clearDepositForm();
       editing = { kind: "move", id };
       if (Number.isInteger(Number(mv.year)) && Number.isInteger(Number(mv.month))) {
         state.selectedYear = Number(mv.year);
@@ -2674,6 +2816,7 @@
       const t = state.transfers.find(x => x.id === id);
       if (!t) return;
       if (editing && editing.kind === "move") clearMoveForm();
+      if (editing && editing.kind === "deposit") clearDepositForm();
       editing = { kind: "transfer", id };
       setView("accounts");
       render();
@@ -2698,14 +2841,21 @@
       document.getElementById("reserveDate").value = `${monthDatePrefix(state.selectedYear, state.selectedMonth)}-01`;
     }
 
-    function cancelEdit() {
+    // Abandonne la modification en cours (et vide son formulaire) avant d'en commencer une autre.
+    function leaveEdit() {
       if (!editing) return;
       const kind = editing.kind;
       editing = null;
       if (kind === "expense") clearExpenseForm();
       else if (kind === "reserve") clearReserveForm();
       else if (kind === "move") clearMoveForm();
+      else if (kind === "deposit") clearDepositForm();
       else clearTransferForm();
+    }
+
+    function cancelEdit() {
+      if (!editing) return;
+      leaveEdit();
       render();
     }
 
@@ -2715,6 +2865,7 @@
       if (editing && editing.kind === "reserve") clearReserveForm();
       if (editing && editing.kind === "transfer") clearTransferForm();
       if (editing && editing.kind === "move") clearMoveForm();
+      if (editing && editing.kind === "deposit") clearDepositForm();
       editing = { kind: "expense", id };
       setView("expenses");
       document.getElementById("expenseDate").value = e.date || "";
@@ -2734,6 +2885,7 @@
       if (editing && editing.kind === "expense") clearExpenseForm();
       if (editing && editing.kind === "transfer") clearTransferForm();
       if (editing && editing.kind === "move") clearMoveForm();
+      if (editing && editing.kind === "deposit") clearDepositForm();
       editing = { kind: "reserve", id };
       setView("income");
       document.getElementById("reserveDate").value = r.date || "";
@@ -2745,13 +2897,14 @@
     }
 
     function sweepRow(w) {
+      const over = w.amount < 0;
       return `
         <article class="expense-row">
           <div class="row-head">
-            <strong>Reste de ${escapeHtml(monthName(w.index).toLowerCase())} ${w.year}</strong>
-            <span>${money.format(w.amount)}</span>
+            <strong>${over ? "Dépassement" : "Reste"} de ${escapeHtml(monthName(w.index).toLowerCase())} ${w.year}</strong>
+            <span class="${over ? "bad-text" : ""}">${money.format(w.amount)}</span>
           </div>
-          <small>${escapeHtml(w.date)} · versé automatiquement à la réserve</small>
+          <small>${escapeHtml(w.date)} · ${over ? "prélevé automatiquement sur la réserve" : "versé automatiquement à la réserve"}</small>
         </article>`;
     }
 
@@ -2806,16 +2959,17 @@
     }
 
     function renderBudgets() {
-      const total = budgetTotalPercent();
-      const diffPts = Math.round(total * 100) - 100;
+      const y = state.selectedYear;
+      const m = state.selectedMonth;
+      const total = budgetTotalPercent(y, m);
+      const diffPts = Math.round((total * 100 - 100) * 100) / 100;
+      const frNum = n => String(n).replace(".", ",");
       const el = document.getElementById("budgetCheck");
-      const hasPercent = state.budgets.some(b => b.mode !== "amount");
-      el.textContent = !hasPercent ? "" : diffPts === 0 ? "Pourcentages : 100 %" : `Pourcentages : ${pct.format(total)} (${diffPts > 0 ? "+" : ""}${diffPts} pts)`;
+      const hasPercent = state.budgets.some(b => budgetRule(b, y, m).mode !== "amount");
+      el.textContent = !hasPercent ? "" : diffPts === 0 ? "Pourcentages : 100 %" : `Pourcentages : ${pctFine.format(total)} (${diffPts > 0 ? "+" : ""}${frNum(diffPts)} pts)`;
       el.className = "hint" + (diffPts === 0 ? "" : Math.abs(diffPts) <= 5 ? " warn-text" : " bad-text");
       document.getElementById("balancePercents").hidden = !hasPercent || diffPts === 0 || total <= 0;
 
-      const y = state.selectedYear;
-      const m = state.selectedMonth;
       const summary = monthSummary(y, m);
       const split = document.getElementById("budgetSplit");
       const tooMuch = summary.base > 0 && summary.amountsSum > summary.base;
@@ -2825,16 +2979,33 @@
         : `Pour ${monthName(m).toLowerCase()} : ${money.format(summary.base)} de revenu, ${money.format(summary.amountsSum)} en montants, reste à partager ${money.format(summary.shared)}.`;
       split.className = "fine" + (tooMuch ? " bad-text" : "");
 
+      // Les changements valent à partir du mois affiché ; on signale un autre réglage prévu plus tard.
+      const here = periodKey(y, m);
+      const later = state.budgets.flatMap(b => (Array.isArray(b.rules) ? b.rules : []).map(r => ruleKey(r.from))).filter(k => k > here);
+      const laterText = later.length ? ` Un autre réglage commence en ${monthName(Math.min(...later) % 12).toLowerCase()} ${Math.floor(Math.min(...later) / 12)}.` : "";
+      document.getElementById("budgetFrom").textContent =
+        `Ces réglages sont ceux de ${monthName(m).toLowerCase()} ${y}. Ce que tu changes vaut à partir de ce mois ; les mois d'avant ne bougent pas.${laterText}`;
+
+      const orphans = orphanExpenses();
+      const fallback = fallbackBudget();
+      document.getElementById("orphanBox").hidden = !orphans.length || !fallback;
+      if (orphans.length && fallback) {
+        document.getElementById("orphanText").textContent =
+          `${orphans.length} dépense(s) n'appartiennent à aucun poste (poste supprimé). Elles réduisent le reste disponible mais n'apparaissent dans aucune ligne.`;
+        document.getElementById("orphanFix").textContent = `Les ranger dans « ${fallback.name} »`;
+      }
+
       document.getElementById("budgetEditList").innerHTML = state.budgets.length
         ? state.budgets.map(item => {
-          const byAmount = item.mode === "amount";
+          const rule = budgetRule(item, y, m);
+          const byAmount = rule.mode === "amount";
           const row = summary.rows.find(r => r.id === item.id);
-          const value = byAmount ? (numberValue(item.amount) || "") : Math.round(numberValue(item.percent) * 100);
+          const value = byAmount ? (rule.amount || "") : +(rule.percent * 100).toFixed(2);
           return `
           <div class="budget-edit">
             <div class="edit-row">
               <input data-budget-name="${escapeAttr(item.id)}" value="${escapeAttr(item.name)}" placeholder="Nom">
-              <input data-budget-value="${escapeAttr(item.id)}" data-mode="${byAmount ? "amount" : "percent"}" aria-label="${byAmount ? "Montant" : "Pourcentage"}" inputmode="decimal" type="number" min="0" step="${byAmount ? "any" : "1"}" value="${value}">
+              <input data-budget-value="${escapeAttr(item.id)}" data-mode="${byAmount ? "amount" : "percent"}" aria-label="${byAmount ? "Montant" : "Pourcentage"}" inputmode="decimal" type="number" min="0" step="any" value="${value}">
               <button class="icon-btn" data-delete-budget="${escapeAttr(item.id)}" title="Supprimer" type="button">×</button>
             </div>
             <div class="budget-options">
@@ -2850,6 +3021,69 @@
         : `<div class="empty">Aucune catégorie. Ajoutes-en une avec le bouton +.</div>`;
     }
 
+    /* ---------- versements à l'épargne (sortent de la réserve) ---------- */
+
+    function editedDeposit() {
+      return editing && editing.kind === "deposit" ? state.deposits.find(x => x.id === editing.id) || null : null;
+    }
+
+    function setDepositMessage(text) { setText("depositMsg", text); }
+
+    function clearDepositForm() {
+      document.getElementById("depositAmount").value = "";
+      document.getElementById("depositNote").value = "";
+      document.getElementById("depositDate").value = todayISO();
+      setDepositMessage("");
+    }
+
+    function depositRow(d) {
+      const isEditing = editing && editing.kind === "deposit" && editing.id === d.id;
+      const goal = state.savings.find(g => g.id === d.goalId);
+      return `
+        <article class="expense-row${isEditing ? " editing" : ""}">
+          <div class="row-head">
+            <strong>${escapeHtml(goal ? goal.name : "Objectif supprimé")}</strong>
+            <span>${money.format(numberValue(d.amount))}</span>
+          </div>
+          <small>${escapeHtml(d.date || "")}${d.note ? ` - ${escapeHtml(d.note)}` : ""}</small>
+          <div class="row-actions">
+            <button class="mini-btn" data-edit-deposit="${escapeAttr(d.id)}" type="button">Modifier</button>
+            <button class="icon-btn" data-delete-deposit="${escapeAttr(d.id)}" title="Retirer : l'argent retourne dans la réserve" type="button">×</button>
+          </div>
+        </article>`;
+    }
+
+    function renderDeposits() {
+      const select = document.getElementById("depositGoal");
+      const current = select.value;
+      select.innerHTML = state.savings.map(g => `<option value="${escapeAttr(g.id)}">${escapeHtml(g.name)}</option>`).join("");
+      if ([...select.options].some(o => o.value === current)) select.value = current;
+      const dateInput = document.getElementById("depositDate");
+      dateInput.value = dateInput.value || todayISO();
+      const edited = editedDeposit();
+      const balance = reserveSummary(state.selectedYear, state.selectedMonth, undefined, edited ? edited.id : undefined).balance;
+      document.getElementById("depositHint").textContent = `Réserve : ${money.format(balance)}`;
+      document.getElementById("depositTitle").textContent = edited ? "Modifier le versement" : "Verser à un objectif";
+      document.getElementById("addDeposit").textContent = edited ? "Enregistrer les modifications" : "Verser";
+      document.getElementById("cancelDepositEdit").hidden = !edited;
+      const list = activeDeposits().sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.c - a.c).slice(0, 15);
+      document.getElementById("depositList").innerHTML = list.length ? list.map(depositRow).join("") : `<div class="empty">Aucun versement pour l'instant.</div>`;
+    }
+
+    function startEditDeposit(id) {
+      const d = state.deposits.find(x => x.id === id);
+      if (!d) return;
+      leaveEdit();
+      editing = { kind: "deposit", id };
+      setView("savings");
+      render();
+      document.getElementById("depositGoal").value = state.savings.some(g => g.id === d.goalId) ? d.goalId : "";
+      document.getElementById("depositAmount").value = numberValue(d.amount);
+      document.getElementById("depositDate").value = d.date || todayISO();
+      document.getElementById("depositNote").value = d.note || "";
+      document.getElementById("depositAmount").focus();
+    }
+
     function renderSavings() {
       document.getElementById("savingEditList").innerHTML = state.savings.length
         ? state.savings.map(item => `
@@ -2860,7 +3094,7 @@
             </div>
             <div class="grid-2">
               <div class="form-row"><label>Cible</label><input data-saving-target="${escapeAttr(item.id)}" type="number" min="0" step="0.01" value="${numberValue(item.target) || ""}"></div>
-              <div class="form-row"><label>Versé</label><input data-saving-paid="${escapeAttr(item.id)}" type="number" min="0" step="0.01" value="${numberValue(item.paid) || ""}"></div>
+              <div class="form-row"><label>Déjà versé avant</label><input data-saving-paid="${escapeAttr(item.id)}" type="number" min="0" step="0.01" value="${numberValue(item.paid) || ""}"></div>
             </div>
           </article>`).join("")
         : `<div class="empty">Aucun objectif. Ajoutes-en un avec le bouton +.</div>`;
@@ -2951,16 +3185,22 @@
         const name = input.value.trim() || item.name;
         if (name !== item.name) { item.name = name; item.u = stamp(); }
       });
+      const y = state.selectedYear;
+      const m = state.selectedMonth;
       document.querySelectorAll("[data-budget-value]").forEach(input => {
         const item = state.budgets.find(b => b.id === input.dataset.budgetValue);
         if (!item) return;
+        const rule = budgetRule(item, y, m);
         if (input.dataset.mode === "amount") {
           const amount = Math.max(0, numberValue(input.value));
-          if (amount !== numberValue(item.amount)) { item.amount = amount; item.u = stamp(); }
+          if (amount !== rule.amount) setBudgetRule(item, y, m, { amount });
           return;
         }
-        const percent = numberValue(input.value) / 100;
-        if (Math.abs(percent - numberValue(item.percent)) > 1e-9) { item.percent = percent; item.u = stamp(); }
+        // Un champ resté tel qu'affiché ne change rien (pas d'arrondi silencieux).
+        const shown = +(rule.percent * 100).toFixed(2);
+        if (numberValue(input.value) === shown) return;
+        const percent = Math.max(0, numberValue(input.value)) / 100;
+        if (Math.abs(percent - rule.percent) > 1e-9) setBudgetRule(item, y, m, { percent });
       });
       document.querySelectorAll("[data-budget-fixed]").forEach(input => {
         const item = state.budgets.find(b => b.id === input.dataset.budgetFixed);
@@ -3138,6 +3378,12 @@
       if (SYNC.key.startsWith("eyJ")) headers.Authorization = `Bearer ${SYNC.key}`;
       const res = await fetch(`${SYNC.url}/rest/v1/rpc/${fn}`, { method: "POST", headers, body: JSON.stringify(args) });
       if (!res.ok) throw syncError("http", `HTTP ${res.status}`);
+      const serverTime = Date.parse(res.headers.get("date") || "");
+      if (Number.isFinite(serverTime)) {
+        const gap = serverTime - Date.now();
+        clockOffset = Math.abs(gap) < 5000 ? 0 : gap;
+        try { localStorage.setItem(CLOCK_KEY, String(clockOffset)); } catch { /* stockage bloqué */ }
+      }
       const text = await res.text();
       return text ? JSON.parse(text) : null;
     }
@@ -3348,7 +3594,20 @@
 
     /* ---------- initialisation ---------- */
 
+    // Au premier lancement d'un nouveau mois, on se place sur ce mois (sans quoi l'appli rouvre l'ancien).
+    function followCalendar() {
+      const p = startPeriod();
+      const key = `${p.year}-${p.index}`;
+      if (state.lastSeen === key) return false;
+      state.lastSeen = key;
+      state.selectedYear = p.year;
+      state.selectedMonth = p.index;
+      state.years = deriveYears(state);
+      return true;
+    }
+
     function setup() {
+      followCalendar();
       const monthSelect = document.getElementById("monthSelect");
       monthSelect.innerHTML = MONTHS.map((month, index) => `<option value="${index}">${month}</option>`).join("");
       monthSelect.value = state.selectedMonth;
@@ -3398,6 +3657,16 @@
 
         const editExpense = event.target.closest("[data-edit-expense]");
         if (editExpense) { startEditExpense(editExpense.dataset.editExpense); return; }
+
+        const editDeposit = event.target.closest("[data-edit-deposit]");
+        if (editDeposit) { startEditDeposit(editDeposit.dataset.editDeposit); return; }
+
+        const deleteDeposit = event.target.closest("[data-delete-deposit]");
+        if (deleteDeposit) {
+          deleteItem("deposits", deleteDeposit.dataset.deleteDeposit);
+          commit();
+          return;
+        }
 
         const editReserve = event.target.closest("[data-edit-reserve]");
         if (editReserve) { startEditReserve(editReserve.dataset.editReserve); return; }
@@ -3456,9 +3725,23 @@
         if (deleteBudget) {
           const id = deleteBudget.dataset.deleteBudget;
           const budget = state.budgets.find(b => b.id === id);
-          const hasSpend = budget && state.expenses.some(e => categoryMatches(e, budget));
-          if (hasSpend && !confirm(`« ${budget.name} » a des dépenses associées. Elles resteront dans le journal mais ne compteront plus dans aucun budget. Supprimer quand même ?`)) return;
           commitBudgetEdits();
+          const y = state.selectedYear;
+          const m = state.selectedMonth;
+          const target = fallbackBudget(id);
+          const linked = budget ? state.expenses.filter(e => categoryMatches(e, budget)) : [];
+          const share = budget ? budgetRule(budget, y, m) : null;
+          const giveShare = !!(target && share && share.mode === "percent" && share.percent > 0 && budgetRule(target, y, m).mode === "percent");
+          if (budget && (linked.length || giveShare)) {
+            const text = target
+              ? `« ${budget.name} » a ${linked.length} dépense(s). Elles seront rangées dans « ${target.name} »${giveShare ? ` et sa part (${pctFine.format(share.percent)}) lui sera ajoutée` : ""}. Supprimer quand même ?`
+              : `« ${budget.name} » a des dépenses et c'est le dernier poste : elles ne seront rattachées à aucun poste. Supprimer quand même ?`;
+            if (!confirm(text)) return;
+          }
+          if (budget && target) {
+            linked.forEach(e => { e.categoryId = target.id; e.category = target.name; e.u = stamp(); });
+            if (giveShare) setBudgetRule(target, y, m, { percent: budgetRule(target, y, m).percent + share.percent });
+          }
           deleteItem("budgets", id);
           commit();
           return;
@@ -3468,8 +3751,11 @@
         if (deleteSaving) {
           const id = deleteSaving.dataset.deleteSaving;
           const goal = state.savings.find(s => s.id === id);
-          if (goal && numberValue(goal.paid) > 0 && !confirm(`« ${goal.name} » a déjà ${money.format(numberValue(goal.paid))} versés. Supprimer quand même cet objectif ?`)) return;
+          const given = state.deposits.filter(d => d.goalId === id);
+          const back = sumAmounts(given);
+          if (goal && (savingPaid(goal) > 0) && !confirm(`« ${goal.name} » a déjà ${money.format(savingPaid(goal))} versés.${back > 0 ? ` Les ${money.format(back)} pris sur la réserve y retourneront.` : ""} Supprimer quand même cet objectif ?`)) return;
           commitSavingEdits();
+          given.forEach(d => deleteItem("deposits", d.id));
           deleteItem("savings", id);
           commit();
         }
@@ -3604,6 +3890,30 @@
       });
 
       document.getElementById("cancelMoveEdit").addEventListener("click", cancelEdit);
+      document.getElementById("cancelDepositEdit").addEventListener("click", cancelEdit);
+
+      document.getElementById("addDeposit").addEventListener("click", () => {
+        const goalId = document.getElementById("depositGoal").value;
+        const amount = numberValue(document.getElementById("depositAmount").value);
+        const date = document.getElementById("depositDate").value || todayISO();
+        const note = document.getElementById("depositNote").value.trim();
+        const edited = editedDeposit();
+        if (!state.savings.some(g => g.id === goalId)) { setDepositMessage("Crée d'abord un objectif d'épargne."); return; }
+        if (!amount || amount < 0) { setDepositMessage("Saisis le montant à verser."); return; }
+        const balance = reserveSummary(state.selectedYear, state.selectedMonth, undefined, edited ? edited.id : undefined).balance;
+        if (amount > balance + 0.005) { setDepositMessage(`La réserve ne contient que ${money.format(Math.max(0, balance))}.`); return; }
+        setDepositMessage("");
+        if (edited) {
+          Object.assign(edited, { goalId, amount, date, note });
+          edited.u = stamp();
+          editing = null;
+        } else {
+          const t = stamp();
+          state.deposits.push({ id: uid(), goalId, amount, date, note, c: t, u: t });
+        }
+        clearDepositForm();
+        commit();
+      });
 
       document.getElementById("addMove").addEventListener("click", () => {
         const y = state.selectedYear;
@@ -3682,25 +3992,33 @@
         const target = event.target;
         if (target.matches("[data-budget-mode]")) {
           commitBudgetEdits();
+          const y = state.selectedYear;
+          const m = state.selectedMonth;
           const item = state.budgets.find(b => b.id === target.dataset.budgetMode);
           if (!item) return;
           if (target.value === "amount") {
             // On part de la limite actuelle : rien ne change tant qu'on ne modifie pas le montant.
-            const summary = monthSummary(state.selectedYear, state.selectedMonth);
+            const summary = monthSummary(y, m);
             const row = summary.rows.find(r => r.id === item.id);
+            const rule = budgetRule(item, y, m);
             // Pourcentages pas encore réajustés (un autre poste vient de passer en montant) : on reprend sa part du revenu.
-            const balanced = Math.round(budgetTotalPercent() * 100) === 100;
-            const current = balanced && row ? row.limit - row.shift : summary.base * numberValue(item.percent);
-            if (!(numberValue(item.amount) > 0)) item.amount = Math.max(0, Math.round(current));
-            item.mode = "amount";
+            const balanced = Math.abs(budgetTotalPercent(y, m) - 1) < 0.0005;
+            const current = balanced && row ? row.limit - row.shift : summary.base * rule.percent;
+            setBudgetRule(item, y, m, { mode: "amount", amount: rule.amount > 0 ? rule.amount : Math.max(0, Math.round(current)) });
           } else {
-            item.mode = "percent";
+            setBudgetRule(item, y, m, { mode: "percent" });
           }
-          item.u = stamp();
           commit();
           return;
         }
         if (target.matches("[data-budget-fixed]")) { commitBudgetEdits(); commit(); }
+      });
+
+      document.getElementById("orphanFix").addEventListener("click", () => {
+        const target = fallbackBudget();
+        if (!target) return;
+        orphanExpenses().forEach(e => { e.categoryId = target.id; e.category = target.name; e.u = stamp(); });
+        commit();
       });
 
       document.getElementById("balancePercents").addEventListener("click", () => {
@@ -3807,7 +4125,11 @@
       window.addEventListener("hashchange", openShortcut);
 
       // Au retour sur l'appli, le jour a pu changer : on recalcule, puis on synchronise.
-      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { render({ fromSync: true }); scheduleSync(200); } });
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState !== "visible") return;
+        if (followCalendar()) { if (editing) cancelEdit(); resetExpenseDate(); render(); } else render({ fromSync: true });
+        scheduleSync(200);
+      });
       window.addEventListener("online", () => scheduleSync(200));
       window.addEventListener("offline", () => { if (syncEnabled()) setSyncStatus("offline"); });
       setInterval(() => {
