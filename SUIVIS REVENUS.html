@@ -419,6 +419,7 @@
     .day-amount span { color: var(--muted); font-size: 0.82rem; }
 
     #forecastList { display: grid; gap: 10px; }
+    #adviceList { display: grid; gap: 10px; }
 
     .big-input { font-size: 1.8rem; font-weight: 780; }
 
@@ -622,7 +623,7 @@
       /* Prévisions : le total sur toute la largeur, puis les postes sur deux colonnes. */
       #forecast.active { column-count: 1; }
 
-      #forecastList { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+      #forecastList, #adviceList { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
     }
 
     [hidden] { display: none !important; }
@@ -852,6 +853,8 @@
             <button class="btn" type="button" data-jump="quick">+ Dépense rapide</button>
           </div>
           <button class="btn secondary" type="button" data-jump="forecast">Prévisions par jour</button>
+          <button class="btn secondary" type="button" data-jump="advice">Mon analyse et mes conseils</button>
+          <p class="fine" id="adviceTeaser"></p>
         </div>
         <section class="panel" id="globalPanel">
           <div class="panel-title">
@@ -1133,6 +1136,21 @@
           <button class="btn secondary" type="button" data-jump="dashboard">Retour à l'accueil</button>
         </section>
         <div id="forecastList"></div>
+      </section>
+
+      <section id="advice" class="view" aria-label="Analyse">
+        <section class="panel">
+          <div class="panel-title">
+            <h2>Mon analyse</h2>
+            <span class="hint" id="adviceHint"></span>
+          </div>
+          <div id="adviceVerdict" class="stack"></div>
+        </section>
+        <div id="adviceList"></div>
+        <section class="panel">
+          <p class="fine">Ces repères viennent uniquement de tes propres chiffres et de règles de bon sens courantes en gestion de budget (dépenser moins que ce qu'on gagne, garder un coussin de sécurité). Ce ne sont pas les conseils d'un conseiller financier agréé : pour un placement, un crédit ou les impôts, demande l'avis d'un professionnel.</p>
+          <button class="btn secondary" type="button" data-jump="dashboard">Retour à l'accueil</button>
+        </section>
       </section>
 
       <section id="accounts" class="view" aria-label="Comptes">
@@ -1989,6 +2007,7 @@
       renderHeader();
       renderDashboard();
       renderForecast();
+      renderAdvice();
       renderCheck();
       renderQuick();
       renderMoves();
@@ -2249,6 +2268,179 @@
       total.innerHTML = html;
       // Les postes à suivre au jour le jour d'abord, les postes fixes ensuite.
       list.innerHTML = [...f.items].sort((a, b) => Number(!!a.fixed) - Number(!!b.fixed)).map(row => forecastCard(row, f)).join("");
+    }
+
+    /* ---------- analyse : vit-on dans ses moyens ? ---------- */
+
+    // Tout ce qui est sorti d'un mois : budget + réserve.
+    function monthOutflow(s) { return s.totalSpent + s.viaReserve; }
+
+    // Repères simples tirés des chiffres de l'utilisateur : mois complets depuis le départ + estimation du mois en cours.
+    function adviceReport() {
+      const p = startPeriod();
+      const curKey = periodKey(p.year, p.index);
+      const closed = [];
+      for (let k = periodKey(START.year, START.month); k < curKey; k++) {
+        const s = monthSummary(Math.floor(k / 12), k % 12);
+        if (s.base > 0) closed.push({ year: Math.floor(k / 12), index: k % 12, s });
+      }
+      const recent = closed.slice(-3);
+      const cur = monthSummary(p.year, p.index);
+      const now = new Date();
+      const days = new Date(p.year, p.index + 1, 0).getDate();
+      const day = now.getDate();
+      // Estimation du mois : les postes fixes comptent en entier, le reste est prolongé au rythme actuel.
+      let projection = null;
+      if (cur.base > 0 && day >= 7) {
+        const fixedRows = cur.rows.filter(r => r.fixed);
+        const fixedProj = fixedRows.reduce((sum, r) => sum + Math.max(r.spent, r.limit), 0);
+        const variable = cur.totalSpent - fixedRows.reduce((sum, r) => sum + r.spent, 0) + cur.viaReserve;
+        projection = fixedProj + variable / day * days;
+      }
+      const sumBase = recent.reduce((sum, m) => sum + m.s.base, 0);
+      const sumOut = recent.reduce((sum, m) => sum + monthOutflow(m.s), 0);
+      const ratio = recent.length ? sumOut / sumBase : projection != null ? projection / cur.base : null;
+      const avgOut = recent.length ? sumOut / recent.length : projection;
+      const findings = [];
+      const add = (level, title, text, tip) => findings.push({ level, title, text, tip });
+      const m = value => money.format(Math.round(value));
+
+      // 1. Postes qui dépassent leur limite, d'un mois à l'autre
+      const perCat = new Map();
+      // Le mois en cours n'est pas fini : il ne compte que s'il dépasse déjà.
+      const scope = [...recent.map(x => x.s), ...(cur.base > 0 ? [cur] : [])];
+      const tally = (sm, isCurrent) => sm.rows.forEach(r => {
+        const e = perCat.get(r.id) || { name: r.name, months: 0, over: 0, overshoot: 0, usage: 0, usedMonths: 0, fixed: !!r.fixed, limit: r.limit };
+        if (!isCurrent) { e.usage += r.limit > 0 ? r.spent / r.limit : 0; e.usedMonths += 1; }
+        if (!isCurrent || r.status === "bad") e.months += 1;
+        if (r.status === "bad") { e.over += 1; e.overshoot += r.spent - r.limit; }
+        perCat.set(r.id, e);
+      });
+      recent.forEach(x => tally(x.s, false));
+      if (cur.base > 0) tally(cur, true);
+      const overCats = [...perCat.values()].filter(e => e.over >= 2 || (e.over >= 1 && scope.length === 1)).sort((a, b) => b.overshoot - a.overshoot);
+      overCats.forEach(e => add(e.over >= 3 ? "bad" : "warn", `« ${e.name} » dépasse sa limite`,
+        `${e.over} mois sur ${e.months}, de ${m(e.overshoot / e.over)} en moyenne.`,
+        `Soit tu relèves sa limite en la prenant sur un poste peu utilisé (onglet Budgets), soit tu réduis cette dépense. C'est le premier poste à regarder.`));
+      const roomy = [...perCat.values()].filter(e => !e.fixed && e.limit > 0 && e.usedMonths >= 2 && e.usage / e.usedMonths < 0.5);
+      if (roomy.length) add("ok", `De la marge sur ${roomy.map(e => `« ${e.name} »`).join(", ")}`,
+        `Tu utilises moins de la moitié de ${roomy.length > 1 ? "leurs limites" : "sa limite"}.`,
+        overCats.length ? "Tu peux déplacer une partie de cette marge vers le poste qui dépasse." : "Tu peux en déplacer une partie vers l'épargne, ou revoir cette limite à la baisse.");
+
+      // 2. Rythme du mois en cours
+      const f = forecast(p.year, p.index);
+      const fast = f.mode === "now" ? f.items.filter(r => !r.fixed && r.tooFast && r.status !== "bad") : [];
+      if (fast.length) add("warn", `Rythme rapide ce mois-ci : ${fast.map(r => `« ${r.name} »`).join(", ")}`,
+        `Tu as déjà dépensé plus que la part du mois écoulée. À ce rythme, ${fast.length > 1 ? "ces postes dépasseront" : "ce poste dépassera"} leur limite.`,
+        "Regarde « Prévisions par jour » pour savoir combien il te reste à dépenser par jour.");
+
+      // 3. Part payée par la réserve
+      const viaReserve = scope.reduce((sum, sm) => sum + sm.viaReserve, 0);
+      const outAll = scope.reduce((sum, sm) => sum + monthOutflow(sm), 0);
+      const reserveNow = reserveSummary(p.year, p.index).balance;
+      if (reserveNow < 0) add("bad", "Ta réserve est en négatif",
+        `Elle est à ${m(reserveNow)} : tu as dépensé de l'argent que tu n'avais pas mis de côté.`,
+        "Évite toute nouvelle dépense payée par la réserve, et laisse le reste du budget des prochains mois la remplir.");
+      else if (outAll > 0 && viaReserve / outAll > 0.2) add(viaReserve / outAll > 0.4 ? "bad" : "warn", "Tu puises souvent dans la réserve",
+        `${pct.format(viaReserve / outAll)} de tes dépenses récentes ont été payées par la réserve.`,
+        "La réserve sert aux imprévus. Si ces dépenses reviennent chaque mois, intègre-les dans un poste du budget.");
+
+      // 4. Coussin de sécurité
+      const urgence = state.savings.find(g => g.id === "default-fonds-urgence" || /urgence/i.test(g.name));
+      const cushion = Math.max(0, reserveNow) + (urgence ? savingPaid(urgence) : 0);
+      if (avgOut > 0 && reserveNow >= 0) {
+        const months = cushion / avgOut;
+        const txt = `Réserve${urgence ? " et fonds d'urgence" : ""} : ${m(cushion)}, soit ${months.toFixed(1).replace(".", ",")} mois de dépenses.`;
+        if (months < 1) add(recent.length ? "bad" : "warn", "Coussin de sécurité très faible", txt + (recent.length ? "" : " C'est normal au tout début : tu pars de zéro."), "Vise d'abord un mois de dépenses, puis trois : verse chaque mois le reste du budget dans la réserve ou le fonds d'urgence.");
+        else if (months < 3) add("warn", "Coussin de sécurité à renforcer", txt, "Le repère courant est de trois à six mois de dépenses : continue d'alimenter la réserve avec ce qui reste de chaque mois.");
+        else add("ok", "Coussin de sécurité solide", txt, "Tu es couvert en cas de coup dur. Tu peux maintenant viser tes objectifs d'épargne.");
+      }
+
+      // 5. Poids des dépenses fixes
+      if (cur.base > 0) {
+        const fixedSum = cur.rows.filter(r => r.fixed).reduce((sum, r) => sum + r.limit, 0);
+        const share = fixedSum / cur.base;
+        if (share > 0.5) add(share > 0.6 ? "bad" : "warn", "Tes dépenses fixes pèsent lourd",
+          `${pct.format(share)} de ton revenu part dans les postes fixes : il reste peu de souplesse.`,
+          "Regarde si un abonnement ou une charge peut être renégocié ou supprimé : ce sont les économies qui durent.");
+      }
+
+      // 6. Qualité du suivi
+      const monthsInScope = new Set([...recent.map(x => monthDatePrefix(x.year, x.index)), monthDatePrefix(p.year, p.index)]);
+      const tracked = state.expenses.filter(e => monthsInScope.has(String(e.date || "").slice(0, 7)));
+      const totalTracked = sumAmounts(tracked);
+      const fromPoint = sumAmounts(tracked.filter(e => e.checkin));
+      if (totalTracked > 0 && fromPoint / totalTracked > 0.25) add("warn", "Une bonne part de tes dépenses n'est pas détaillée",
+        `${pct.format(fromPoint / totalTracked)} des dépenses ont été notées seulement au moment d'un « point » du solde.`,
+        "Note chaque dépense juste après l'avoir faite avec « Dépense rapide » : l'analyse sera bien plus juste.");
+
+      // 7. Revenu irrégulier
+      const incomes = [];
+      for (let k = periodKey(START.year, START.month) - 1; k < curKey; k++) {
+        const v = incomeTotal(Math.floor(k / 12), k % 12);
+        if (v > 0) incomes.push(v);
+      }
+      if (incomes.length >= 3) {
+        const avg = incomes.reduce((a, b) => a + b, 0) / incomes.length;
+        if ((Math.max(...incomes) - Math.min(...incomes)) / avg > 0.3) add("warn", "Ton revenu varie beaucoup d'un mois à l'autre",
+          `De ${m(Math.min(...incomes))} à ${m(Math.max(...incomes))}.`,
+          "Base ton budget sur ton mois le plus bas : ce qui arrive en plus va dans la réserve.");
+      }
+
+      // Verdict principal
+      let verdict = null;
+      if (ratio != null && Number.isFinite(ratio)) {
+        const level = ratio <= 0.9 ? "ok" : ratio <= 1 ? "warn" : "bad";
+        const gap = recent.length ? (sumOut - sumBase) / recent.length : projection - cur.base;
+        const basis = recent.length ? `Sur ${recent.length === 1 ? "ton dernier mois complet" : `tes ${recent.length} derniers mois complets`}` : `D'après les ${day} premiers jours du mois (estimation)`;
+        const worst = [...perCat.values()].filter(e => !e.fixed).sort((a, b) => b.usage / Math.max(1, b.usedMonths) - a.usage / Math.max(1, a.usedMonths))[0];
+        verdict = {
+          level, ratio,
+          title: level === "ok" ? "Tu vis dans tes moyens" : level === "warn" ? "Tu vis à la limite de tes moyens" : "Tu vis au-dessus de tes moyens",
+          text: `${basis}, tu dépenses ${pct.format(ratio)} de ce que tu gagnes${level === "ok" ? ` : il reste environ ${m(-gap)} par mois à mettre de côté.` : level === "warn" ? " : il reste très peu de marge, un imprévu te mettrait dans le rouge." : ` : il manque environ ${m(gap)} par mois, comblés par la réserve ou des dépassements.`}`,
+          tip: level === "ok" ? "Garde ce rythme et verse le reste dans l'épargne ou la réserve. Le repère courant : dépenser moins de 90 % de ses revenus."
+            : level === "warn" ? `Cherche à gagner 5 à 10 % de marge${worst ? `, en commençant par « ${worst.name} »` : ""}.`
+            : `Il faut réduire d'environ ${m(gap)} par mois pour revenir à l'équilibre${worst ? `, en commençant par « ${worst.name} »` : ""}.`
+        };
+      }
+      const rank = { bad: 0, warn: 1, ok: 2 };
+      findings.sort((a, b) => rank[a.level] - rank[b.level]);
+      return { verdict, findings, closedCount: recent.length, projection, cur, day, days };
+    }
+
+    function renderAdvice() {
+      const a = adviceReport();
+      const teaser = document.getElementById("adviceTeaser");
+      const verdictBox = document.getElementById("adviceVerdict");
+      const list = document.getElementById("adviceList");
+      document.getElementById("adviceHint").textContent = a.closedCount
+        ? `${a.closedCount} mois complet${a.closedCount > 1 ? "s" : ""} + le mois en cours`
+        : "mois en cours seulement";
+      const label = { ok: "Dans tes moyens", warn: "À surveiller", bad: "À corriger" };
+      if (!a.verdict) {
+        teaser.textContent = "";
+        verdictBox.innerHTML = `<div class="empty">Pas encore assez de chiffres pour juger. ${a.cur.base > 0
+          ? "Reviens après une semaine de dépenses notées."
+          : "Saisis d'abord le revenu du mois précédent (onglet Revenus)."} Plus tu notes, plus l'analyse est juste ; elle devient vraiment fiable après deux ou trois mois complets.</div>`;
+      } else {
+        const v = a.verdict;
+        teaser.textContent = `${v.title} (${pct.format(v.ratio)} de tes revenus dépensés).`;
+        teaser.className = "fine" + (v.level === "bad" ? " bad-text" : v.level === "warn" ? " warn-text" : "");
+        verdictBox.innerHTML = `
+          <article class="budget-row">
+            <div class="row-head"><strong>${escapeHtml(v.title)}</strong><span class="status ${v.level}">${label[v.level]}</span></div>
+            <div class="day-amount"><b class="${v.level === "bad" ? "bad-text" : ""}">${pct.format(v.ratio)}</b><span>de ce que tu gagnes est dépensé</span></div>
+            <p class="fine">${escapeHtml(v.text)}</p>
+            <p class="fine"><b>Conseil :</b> ${escapeHtml(v.tip)}</p>
+            <p class="fine">Repère : en dessous de 90 %, tu peux épargner ; entre 90 et 100 %, il ne reste presque rien ; au-dessus de 100 %, tu puises dans tes réserves ou tu t'endettes.</p>
+          </article>`;
+      }
+      list.innerHTML = a.findings.map(x => `
+        <article class="budget-row">
+          <div class="row-head"><strong>${escapeHtml(x.title)}</strong><span class="status ${x.level}">${label[x.level]}</span></div>
+          <p class="fine">${escapeHtml(x.text)}</p>
+          <p class="fine"><b>Conseil :</b> ${escapeHtml(x.tip)}</p>
+        </article>`).join("");
     }
 
     /* ---------- faire le point : on recopie le solde réel, l'écart est enregistré ---------- */
